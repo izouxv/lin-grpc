@@ -1,0 +1,86 @@
+import tls
+import std.net
+import std.http
+import std.os
+import std.strings
+
+fun Https(stream: tls.Stream, client: Bool, port: I64) -> Unit ! String {
+	let raw = StringBuilder.New()
+	if client {
+		_ = try stream.Write("GET /health HTTP/1.1\r\nHost: 127.0.0.1:" + I64ToString(port) + "\r\nConnection: close\r\n\r\n")
+	}
+	for raw.Len() < 8192 {
+		let part = try stream.Read(4096)
+		if part == "" { break }
+		raw.Append(part)
+		if !client && raw.Build().IndexOf("\r\n\r\n") >= 0 { break }
+	}
+	if client {
+		let resp = try http.ParseResponse(raw.Build())
+		if resp.status != 200 || resp.body != "ok" { return .Err("bad HTTPS response") }
+	} else {
+		let req = try http.ParseRequest(raw.Build())
+		if req.method != "GET" || req.path != "/health" {
+			return .Err("bad HTTPS request")
+		}
+		_ = try stream.Write(http.Response.Ok("ok").Format())
+	}
+	.Ok(.())
+}
+
+fun Run() -> Unit ! String {
+	let port = I64.Parse(os.Env("PORT")) ?? 0
+	let host = os.Env("HOSTNAME_TEST")
+	let ca = os.Env("CA")
+	let protos: List[String] = ["h2", "http/1.1"]
+	let stream = if host != "" {
+		try tls.Connect(host, port, ca, protos)
+	} else {
+		var listener = try net.TcpListener.Listen("127.0.0.1", port)
+		defer {
+			listener.Close()
+		}
+		Println(listener.Port())
+		os.FlushStdout()
+		let tcp = try listener.Accept()
+		try tls.Accept(tcp, os.Env("CERT"), os.Env("KEY"), protos)
+	}
+	defer {
+		stream.Close()
+	}
+	Println("ALPN=" + stream.NegotiatedProtocol())
+	if stream.NegotiatedProtocol() == "http/1.1" {
+		return Https(stream, host != "", port)
+	}
+	if host != "" {
+		_ = try stream.Write("ping")
+	}
+	let buf = StringBuilder.New()
+	for buf.Len() < 32768 {
+		let part = try stream.Read(4096)
+		if part == "" { return .Err("early close") }
+		buf.Append(part)
+	}
+	let n = try stream.Write(buf.Build())
+	if n != 32768 { return .Err("short write") }
+	if try stream.Read(1) != "" { return .Err("expected EOF") }
+	let alias = stream
+	alias.Close()
+	match stream.Write("closed") {
+		.Ok(_) => {
+			return .Err("write after close")
+		}
+		.Err(_) => {}
+	}
+	.Ok(.())
+}
+
+pub fun Main() -> I64 {
+	match Run() {
+		.Ok(_) => 0
+		.Err(e) => {
+			Println(e)
+			1
+		}
+	}
+}

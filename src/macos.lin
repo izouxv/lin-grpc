@@ -1,0 +1,118 @@
+@file:When(BuildTarget.OS == .MacOS)
+
+import std.ffi
+
+// Lin requires literal library names. Opaque OpenSSL handles use pointer-sized ABI slots.
+@Extern("TLS_method", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun TLS_method() -> USize
+
+@Extern("SSL_CTX_new", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_CTX_new(method: USize) -> USize
+
+@Extern("SSL_CTX_free", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_CTX_free(ctx: USize)
+
+@Extern("SSL_CTX_ctrl", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_CTX_ctrl(ctx: USize, cmd: I32, arg: ffi.CLong, ptr: USize) -> ffi.CLong
+
+@Extern("SSL_CTX_set_verify", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_CTX_set_verify(ctx: USize, mode: I32, cb: USize)
+
+@Extern("SSL_CTX_set_default_verify_paths", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_CTX_set_default_verify_paths(ctx: USize) -> I32
+
+@Extern("SSL_CTX_load_verify_file", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_CTX_load_verify_file(ctx: USize, path: *U8) -> I32
+
+@Extern("SSL_CTX_use_certificate_chain_file", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_CTX_use_certificate_chain_file(ctx: USize, path: *U8) -> I32
+
+@Extern("SSL_CTX_use_PrivateKey_file", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_CTX_use_PrivateKey_file(ctx: USize, path: *U8, typ: I32) -> I32
+
+@Extern("SSL_CTX_check_private_key", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_CTX_check_private_key(ctx: USize) -> I32
+
+@Extern("SSL_CTX_set_default_passwd_cb", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_CTX_set_default_passwd_cb(ctx: USize, cb: USize)
+
+@Extern("SSL_CTX_set_alpn_select_cb", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_CTX_set_alpn_select_cb(ctx: USize, cb: USize, arg: *U8)
+
+@Extern("SSL_select_next_proto", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_select_next_proto(out: **U8, len: *U8, server: *U8, slen: U32, client: *U8, clen: U32) -> I32
+
+@Extern("SSL_new", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_new(ctx: USize) -> USize
+
+@Extern("SSL_free", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_free(ssl: USize)
+
+@Extern("SSL_set_bio", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_set_bio(ssl: USize, rx: USize, tx: USize)
+
+@Extern("SSL_set_accept_state", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_set_accept_state(ssl: USize)
+
+@Extern("SSL_set_connect_state", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_set_connect_state(ssl: USize)
+
+@Extern("SSL_ctrl", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_ctrl(ssl: USize, cmd: I32, arg: ffi.CLong, ptr: USize) -> ffi.CLong
+
+@Extern("SSL_set1_host", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_set1_host(ssl: USize, host: *U8) -> I32
+
+@Extern("SSL_get0_param", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_get0_param(ssl: USize) -> USize
+
+@Extern("SSL_set_alpn_protos", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_set_alpn_protos(ssl: USize, wire: *U8, n: U32) -> I32
+
+@Extern("SSL_get0_alpn_selected", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_get0_alpn_selected(ssl: USize, data: **U8, n: *U32)
+
+@Extern("SSL_do_handshake", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_do_handshake(ssl: USize) -> I32
+
+@Extern("SSL_read", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_read(ssl: USize, buf: *U8, n: I32) -> I32
+
+@Extern("SSL_write", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_write(ssl: USize, buf: *U8, n: I32) -> I32
+
+@Extern("SSL_get_error", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_get_error(ssl: USize, result: I32) -> I32
+
+@Extern("SSL_shutdown", lib: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib")
+fun SSL_shutdown(ssl: USize) -> I32
+
+@Extern("BIO_s_mem", lib: "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
+fun BIO_s_mem() -> USize
+
+@Extern("BIO_new", lib: "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
+fun BIO_new(method: USize) -> USize
+
+@Extern("BIO_free", lib: "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
+fun BIO_free(bio: USize) -> I32
+
+@Extern("BIO_ctrl_pending", lib: "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
+fun BIO_ctrl_pending(bio: USize) -> USize
+
+@Extern("BIO_read", lib: "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
+fun BIO_read(bio: USize, buf: *U8, n: I32) -> I32
+
+@Extern("BIO_write", lib: "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
+fun BIO_write(bio: USize, buf: *U8, n: I32) -> I32
+
+@Extern("X509_VERIFY_PARAM_set1_ip_asc", lib: "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
+fun X509_VERIFY_PARAM_set1_ip_asc(param: USize, ip: *U8) -> I32
+
+@Extern("ERR_clear_error", lib: "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
+fun ERR_clear_error()
+
+@Extern("ERR_get_error", lib: "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
+fun ERR_get_error() -> ffi.CULong
+
+@Extern("ERR_error_string_n", lib: "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
+fun ERR_error_string_n(code: ffi.CULong, buf: *U8, n: USize)
