@@ -1,0 +1,204 @@
+import tls.http2
+import std.time
+import std.strings
+
+struct Pool {
+	links: Map[I64, http2.Session]
+	next: I64
+	closed: Bool
+}
+
+pub struct ClientConn {
+	pub targets: List[struct(String, I64)]
+	pub policy: String
+	pub plain: Bool
+	pub interceptors: List[(Context, String) -> Status]
+	ca: String
+	gate: Channel[I64]
+	pool: ^Pool
+}
+
+fun TimeoutHeader(ns: I64) -> String {
+	var n = ns
+	for unit in ["n", "u", "m", "S", "M", "H"] {
+		if n <= 99999999 { return I64ToString(n) + unit }
+		let ratio = if unit == "S" || unit == "M" { 60 } else { 1000 }
+		n = (n - 1) / ratio + 1
+	}
+	"99999999H"
+}
+
+type DialResult = http2.Session ! String
+
+// A dial may still be inside the system resolver when the RPC expires.
+// The unbuffered handoff keeps late sessions out of the pool.
+fun ConnectTo(ctx: Context, host: String, port: I64, ca: String, plain: Bool) -> DialResult {
+	let ready = Channel[DialResult].New(0)
+	var abandoned = Channel[I64].New(1)
+	defer {
+		abandoned.Close()
+	}
+	_ = spawn {
+		let result = http2.Dial(host, port, ca, plain, ctx.deadline)
+		select {
+			ready <- result {}
+			<-abandoned {
+				if let .Ok(link) = result {
+					link.Stop()
+				}
+			}
+		}
+	}
+	for ctx.Status().code == 0 {
+		let next = select {
+			let value = <-ready {
+				value
+			}
+			_ {
+				Option[DialResult].None
+			}
+		}
+		if let .Some(result) = next {
+			return result
+		}
+		time.SleepMillis(1)
+	}
+	.Err("dial interrupted")
+}
+
+def ClientConn {
+	pub fun New(host: String, port: I64, caFile: String) -> ClientConn {
+		ClientConn{
+			targets: [.(host, port)]
+			policy: "pick_first"
+			plain: false
+			ca: caFile
+			interceptors: []
+			gate: Channel[I64].New(1)
+			pool: box Pool{ links: [:]; next: 0; closed: false }
+		}
+	}
+
+	pub fun Close(self) {
+		_ = self.gate <- 1
+		defer {
+			_ = <-self.gate
+		}
+		if self.pool.closed { return }
+		self.pool.closed = true
+		for _, link in self.pool.links {
+			link.Stop()
+		}
+	}
+
+	fun Pick(self, ctx: Context) -> struct(http2.Session, String) ! Status {
+		for {
+			if let .Ok = self.gate.TrySend(1) {
+				break
+			}
+			let st = ctx.Status()
+			if st.code != 0 { return .Err(st) }
+			time.SleepMillis(1)
+		}
+		defer {
+			_ = <-self.gate
+		}
+		let p = self.pool
+		if p.closed { return .Err(Error(14, "connection closed")) }
+		if self.policy != "pick_first" && self.policy != "round_robin" {
+			return .Err(Error(3, "unknown policy"))
+		}
+		var i = 0
+		var failure = "no targets"
+		for i < self.targets.Len() {
+			let index = (p.next + i) % self.targets.Len()
+			let target = self.targets[index]
+			let addr = target.0 + ":" + I64ToString(target.1)
+			if let .Some(link) = p.links.Get(index) {
+				if !link.Closed() {
+					p.next = if self.policy == "round_robin" { index + 1 } else { index }
+					return .Ok(.(link, addr))
+				}
+				_ = p.links.Delete(index)
+			}
+			match ConnectTo(ctx, target.0, target.1, self.ca, self.plain) {
+				.Ok(link) => {
+					p.links.Set(index, link)
+					p.next = if self.policy == "round_robin" { index + 1 } else { index }
+					return .Ok(.(link, addr))
+				}
+				.Err(e) => {
+					if ctx.Status().code != 0 { return .Err(ctx.Status()) }
+					failure = e
+				}
+			}
+			i += 1
+		}
+		.Err(Error(14, failure))
+	}
+
+	pub fun Open(self, ctx: Context, path: String) -> Stream ! Status {
+		if !path.StartsWith("/") || ctx.limit < 0 {
+			return .Err(Error(3, "invalid method or limit"))
+		}
+		for hook in self.interceptors {
+			let st = hook(ctx, path)
+			if st.code != 0 { return .Err(st) }
+		}
+		let status = ctx.Status()
+		if status.code != 0 { return .Err(status) }
+		var i = 0
+		for i < path.Len() {
+			if path.ByteAt(i) <= 32 || path.ByteAt(i) >= 127 {
+				return .Err(Error(3, "invalid method"))
+			}
+			i += 1
+		}
+		let pair = try self.Pick(ctx)
+		let scheme = if self.plain { "http" } else { "https" }
+		let fields: Metadata = [.(":method", "POST"), .(":scheme", scheme), .(":authority", pair.1), .(":path", path), .("te", "trailers"), .("content-type", "application/grpc"), .("grpc-accept-encoding", "gzip")]
+		if ctx.compress {
+			fields.Push(.("grpc-encoding", "gzip"))
+		}
+		if ctx.deadline != 0 {
+			let ns = ctx.deadline - time.NowNanos()
+			if ns <= 0 { return .Err(Error(4, "deadline exceeded")) }
+			fields.Push(.("grpc-timeout", TimeoutHeader(ns)))
+		}
+		try AddMetadata(fields, ctx.metadata)
+		let link = pair.0
+		match link.Open(fields) {
+			.Err(e) => .Err(Error(14, e))
+			.Ok(w) => .Ok(NewStream(w, ctx, path, false, "", false))
+		}
+	}
+
+	fun Attempt(self, ctx: Context, path: String, data: String) -> String ! Status {
+		let stream = try self.Open(ctx, path)
+		defer {
+			stream.wire.Cancel()
+		}
+		try stream.Send(data)
+		try stream.CloseSend()
+		stream.One()
+	}
+
+	pub fun Invoke(self, ctx: Context, path: String, data: String) -> String ! Status {
+		var count = 1
+		for {
+			match self.Attempt(ctx, path, data) {
+				.Ok(v) => {
+					return .Ok(v)
+				}
+				.Err(e) => {
+					if e.code != 14 || !ctx.idempotent || count >= ctx.attempts || ctx.committed.Get() {
+						return .Err(e)
+					}
+					ctx.trailers.Clear()
+					count += 1
+				}
+			}
+		}
+		.Err(Error(14, "unavailable"))
+	}
+}

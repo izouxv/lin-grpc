@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""protoc plugin for flat proto3 messages and unary Lin gRPC clients."""
+"""protoc plugin for proto3 messages and Lin gRPC clients and servers."""
+import base64
+import json
 import sys
 from pathlib import PurePosixPath
 
@@ -7,10 +9,19 @@ from google.protobuf.compiler import plugin_pb2
 from google.protobuf.descriptor_pb2 import FieldDescriptorProto as F
 
 
-TYPES = {F.TYPE_STRING: "String", F.TYPE_BYTES: "String", F.TYPE_BOOL: "Bool",
-         F.TYPE_INT32: "I32", F.TYPE_INT64: "I64", F.TYPE_UINT32: "U32", F.TYPE_UINT64: "U64"}
-RESERVED = set("""asm box break const continue def defer else enum fixed for fun if import in
-internal let match panic pub recover return select self spawn struct trait try unsafe var true false""".split())
+TYPES = {
+    F.TYPE_STRING: "String",
+    F.TYPE_BYTES: "String",
+    F.TYPE_BOOL: "Bool",
+    F.TYPE_INT32: "I32",
+    F.TYPE_INT64: "I64",
+    F.TYPE_UINT32: "U32",
+    F.TYPE_UINT64: "U64",
+}
+RESERVED = set(
+    """asm box break const continue def defer else enum fixed for fun if import in
+internal let match panic pub recover return select self spawn struct trait try unsafe var true false""".split()
+)
 
 # Private helpers are emitted alongside the messages, once per output directory.
 WIRE = """
@@ -23,12 +34,33 @@ fun PbPut(buf: StringBuilder, value: U64) {
     buf.AppendByte(n as U8)
 }
 
+fun PbFixed(buf:StringBuilder, value:U64, size:I64) {
+    var n = value
+    var i = 0
+    for i < size {
+        buf.AppendByte((n & 255) as U8)
+        n = n >> 8
+        i += 1
+    }
+}
+
 struct PbReader {
     data: String
     pos: I64
 }
 
 def PbReader {
+    fun Fixed(var self, size:I64) -> U64 ! String {
+        let bytes = try self.Take(size as U64)
+        var n:U64 = 0
+        var i = size
+        for i > 0 {
+            i -= 1
+            n = (n << 8) | (bytes.ByteAt(i) as U64)
+        }
+        .Ok(n)
+    }
+
     fun Varint(var self) -> U64 ! String {
         var n: U64 = 0
         var shift: U64 = 0
@@ -53,42 +85,159 @@ def PbReader {
 """
 
 
-def message(desc):
-    if desc.nested_type or desc.enum_type or desc.oneof_decl or desc.extension:
-        raise ValueError(f"{desc.name}: nested types, oneof and explicit presence are unsupported")
+TYPES.update(
+    {
+        F.TYPE_ENUM: "I32",
+        F.TYPE_SINT32: "I32",
+        F.TYPE_SINT64: "I64",
+        F.TYPE_FIXED32: "U32",
+        F.TYPE_FIXED64: "U64",
+        F.TYPE_SFIXED32: "I32",
+        F.TYPE_SFIXED64: "I64",
+        F.TYPE_FLOAT: "F32",
+        F.TYPE_DOUBLE: "F64",
+    }
+)
+FIXED32 = {F.TYPE_FLOAT, F.TYPE_FIXED32, F.TYPE_SFIXED32}
+FIXED64 = {F.TYPE_DOUBLE, F.TYPE_FIXED64, F.TYPE_SFIXED64}
+
+
+def numeric(f, val, typ, wire, buf):
+    if typ == "Bool":
+        encoded = f"if {val} {{ 1 as U64 }} else {{ 0 as U64 }}"
+        decoded = "integer != 0"
+    elif f.type in {F.TYPE_SINT32, F.TYPE_SINT64}:
+        encoded = f"(({val} as I64 as U64) << 1) ^ (({val} as I64 >> 63) as U64)"
+        decoded = f"(((integer >> 1) as I64) ^ (0 - ((integer & 1) as I64))) as {typ}"
+    elif typ in ("F32", "F64"):
+        u = "U" + typ[1:]
+        encoded = f"(unsafe mem.BitCast[{u},{typ}]({val})) as U64"
+        decoded = f"unsafe mem.BitCast[{typ},{u}](integer as {u})"
+    else:
+        encoded = f"{val} as I64 as U64" if typ == "I32" else f"{val} as U64"
+        decoded = f"integer as {typ}"
+    if wire == 0:
+        return f"PbPut({buf}, {encoded})", decoded, "packed.Varint()"
+    size = 4 if wire == 5 else 8
+    return f"PbFixed({buf}, {encoded}, {size})", decoded, f"packed.Fixed({size})"
+
+
+def message(desc, names, full):
+    if desc.extension or any(
+        f.HasField("oneof_index") and not f.proto3_optional for f in desc.field
+    ):
+        raise ValueError(f"{desc.name}: explicit oneof and extensions are unsupported")
     fields, defaults, encode, decode = [], [], [], []
     for f in desc.field:
-        if f.type not in TYPES or f.label != F.LABEL_OPTIONAL or f.proto3_optional:
-            raise ValueError(f"{desc.name}.{f.name}: expected a singular proto3 scalar")
         name = f.name
         if name in RESERVED or name in {"Encode", "Decode"}:
             raise ValueError(f"{desc.name}.{name}: reserved Lin name")
-        typ = TYPES[f.type]
-        default = {"String": '""', "Bool": "false"}.get(typ, "0")
-        fields.append(f"    pub {name}: {typ}")
-        defaults.append(f"{name}: {default}")
-        tag = (f.number << 3) | (2 if typ == "String" else 0)
-        encode += [f"        if self.{name} != {default} {{", f"            PbPut(buf, {tag})"]
-        decode.append(f"            if tag == {tag} {{")
-        if typ == "String":
-            encode += [f"            PbPut(buf, self.{name}.Len() as U64)", f"            buf.Append(self.{name})"]
-            decode.append(f"                msg.{name} = bytes")
-            if f.type == F.TYPE_STRING:
-                decode.append(f'                if !bytes.IsValidUtf8() {{ return .Err("protobuf: invalid UTF-8") }}')
+        sub = f.type == F.TYPE_MESSAGE
+        typ = names[f.type_name] if sub else TYPES[f.type]
+        repeated = f.label == F.LABEL_REPEATED
+        present = not repeated and (sub or f.proto3_optional)
+        wire = (
+            2
+            if sub or typ == "String"
+            else 1 if f.type in FIXED64 else 5 if f.type in FIXED32 else 0
+        )
+        default = {"String": '""', "Bool": "false", "F32": "0.0f32", "F64": "0.0"}.get(
+            typ, "0"
+        )
+        decl = f"List[{typ}]" if repeated else "?" + typ if present else typ
+        fields.append(f"    pub {name}: {decl}")
+        defaults.append(
+            f"{name}: " + ("[]" if repeated else ".None" if present else default)
+        )
+        tag = (f.number << 3) | wire
+        value = f"self.{name}"
+        packed = (
+            repeated
+            and wire != 2
+            and (not f.options.HasField("packed") or f.options.packed)
+        )
+        if packed:
+            encode += [
+                f"        if {value}.Len() > 0 {{",
+                "            let pack = StringBuilder.New()",
+                f"            for item in {value} {{",
+            ]
+        elif repeated:
+            encode.append(f"        for item in {value} {{")
+        elif present:
+            encode.append(f"        if let .Some(item) = {value} {{")
         else:
-            val = "1" if typ == "Bool" else f"self.{name} as I64 as U64" if typ == "I32" else f"self.{name} as U64"
-            encode.append(f"            PbPut(buf, {val})")
-            decoded = "integer != 0" if typ == "Bool" else f"integer as {typ}"
-            decode.append(f"                msg.{name} = {decoded}")
+            encode.append(f"        if {value} != {default} {{")
+        if repeated or present:
+            value = "item"
+        if not packed:
+            encode.append(f"            PbPut(buf, {tag})")
+        decode.append(f"            if tag == {tag} {{")
+        if wire == 2:
+            if sub:
+                value += ".Encode()"
+            encode += [
+                f"            let raw = {value}",
+                "            PbPut(buf, raw.Len() as U64)",
+                "            buf.Append(raw)",
+            ]
+            decoded = f"try {typ}.Decode(bytes)" if sub else "bytes"
+            if f.type == F.TYPE_STRING:
+                decode.append(
+                    '                if !bytes.IsValidUtf8() { return .Err("protobuf: invalid UTF-8") }'
+                )
+        else:
+            put, decoded, read = numeric(
+                f, value, typ, wire, "pack" if packed else "buf"
+            )
+            encode.append("            " + put)
+            if packed:
+                encode.extend(
+                    [
+                        "            }",
+                        "            let raw = pack.Build()",
+                        f"            PbPut(buf, {(f.number<<3)|2})",
+                        "            PbPut(buf,raw.Len() as U64)",
+                        "            buf.Append(raw)",
+                    ]
+                )
+        set_field = (
+            f"msg.{name}.Push({decoded})"
+            if repeated
+            else (
+                f"msg.{name} = .Some({decoded})"
+                if present
+                else f"msg.{name} = {decoded}"
+            )
+        )
+        decode += ["                " + set_field, "            }"]
+        if repeated and wire != 2:
+            decode += [
+                f"            if tag == {(f.number<<3)|2} {{",
+                "                var packed = PbReader{data:bytes;pos:0}",
+                "                for packed.pos < bytes.Len() {",
+                f"                    integer = try {read}",
+                "                    " + set_field,
+                "                }",
+                "            }",
+            ]
         encode.append("        }")
-        decode.append("            }")
-    name = desc.name
-    return "\n".join([f"pub struct {name} {{", *fields, "}", f"def {name} {{",
-        "    pub fun Encode(self) -> String {", "        let buf = StringBuilder.New()", *encode,
-        "        buf.Build()", "    }", f"    pub fun Decode(data: String) -> {name} ! String {{",
-        f"        var msg = {name}{{ " + "; ".join(defaults) + " }",
-        "        var r = PbReader{ data: data; pos: 0 }",
-        """        for r.pos < data.Len() {
+    name = names[full]
+    return "\n".join(
+        [
+            f"pub struct {name} {{",
+            *fields,
+            "}",
+            f"def {name} {{",
+            "    pub fun Encode(self) -> String {",
+            "        let buf = StringBuilder.New()",
+            *encode,
+            "        buf.Build()",
+            "    }",
+            f"    pub fun Decode(data: String) -> {name} ! String {{",
+            f"        var msg = {name}{{ " + "; ".join(defaults) + " }",
+            "        var r = PbReader{ data: data; pos: 0 }",
+            """        for r.pos < data.Len() {
             let tag = try r.Varint()
             if tag < 8 || tag > 4294967295 { return .Err("protobuf: invalid tag") }
             let wire = tag & 7
@@ -100,43 +249,158 @@ def message(desc):
                 let len = try r.Varint()
                 bytes = try r.Take(len)
             } else if wire == 1 {
-                _ = try r.Take(8)
+                integer = try r.Fixed(8)
             } else if wire == 5 {
-                _ = try r.Take(4)
+                integer = try r.Fixed(4)
             } else {
                 return .Err("protobuf: unsupported wire type")
-            }""", *decode, "        }", "        .Ok(msg)", "    }", "}"])
+            }""",
+            *decode,
+            "        }",
+            "        .Ok(msg)",
+            "    }",
+            "}",
+        ]
+    )
+
+
+def bindings(service, names, prefix, describe):
+    out = [f"pub struct {service.name}Client {{ pub conn:grpc.ClientConn }}"]
+    methods = []
+    for m in service.method:
+        req, res = names[m.input_type], names[m.output_type]
+        path = f"/{prefix}{service.name}/{m.name}"
+        tag = service.name + m.name
+        if not m.client_streaming and not m.server_streaming:
+            out.append(
+                f"""pub fun {service.name}_{m.name}(host: String, port: I64, caFile: String, request: {req}) -> {res} ! String {{
+    let data = try grpc.Unary(host, port, caFile, "{path}", request.Encode())
+    {res}.Decode(data)
+}}"""
+            )
+            methods.append(
+                f"""    pub fun {m.name}(self,ctx:grpc.Context,request:{req}) -> {res} ! grpc.Status {{
+        let data = try self.conn.Invoke(ctx,"{path}",request.Encode())
+        match {res}.Decode(data) {{
+            .Ok(msg) => .Ok(msg)
+            .Err(e) => .Err(grpc.Error(13,e))
+        }}
+    }}"""
+            )
+        else:
+            arg = "" if m.client_streaming else f",request:{req}"
+            send = (
+                ""
+                if m.client_streaming
+                else """
+        if let .Err(e) = stream.Send(request.Encode()) { stream.Cancel(); return .Err(e) }
+        try stream.CloseSend()"""
+            )
+            methods.append(
+                f"""    pub fun {m.name}(self,ctx:grpc.Context{arg}) -> {tag}Client ! grpc.Status {{
+        let stream = try self.conn.Open(ctx,"{path}"){send}
+        .Ok({tag}Client{{stream:stream}})
+    }}"""
+            )
+        for server in [True, False]:
+            if not server and not m.client_streaming and not m.server_streaming:
+                continue
+            typ = tag + ("Server" if server else "Client")
+            incoming, outgoing = (req, res) if server else (res, req)
+            many = m.client_streaming if server else m.server_streaming
+            out.append(f"pub struct {typ} {{ pub stream:grpc.Stream }}\ndef {typ} {{")
+            if server or m.client_streaming:
+                out.append(
+                    f"    pub fun Send(self,msg:{outgoing}) -> Unit ! grpc.Status {{ self.stream.Send(msg.Encode()) }}"
+                )
+            if not server and m.client_streaming:
+                out.append(
+                    "    pub fun CloseSend(self) -> Unit ! grpc.Status { self.stream.CloseSend() }"
+                )
+            if many:
+                out.append(
+                    f"""    pub fun Recv(self) -> ?{incoming} ! grpc.Status {{
+        let next = try self.stream.Recv()
+        if let .Some(raw) = next {{
+            match {incoming}.Decode(raw) {{
+                .Ok(msg) => {{return .Ok(.Some(msg))}}
+                .Err(e) => {{return .Err(grpc.Error(13,e))}}
+            }}
+        }}
+        .Ok(.None)
+    }}"""
+                )
+            else:
+                out.append(
+                    f"""    pub fun Recv(self) -> {incoming} ! grpc.Status {{
+        let raw = try self.stream.One()
+        match {incoming}.Decode(raw) {{
+            .Ok(msg) => .Ok(msg)
+            .Err(e) => .Err(grpc.Error(13,e))
+        }}
+    }}"""
+                )
+            out.append("}")
+        out.append(
+            f"""pub fun Register{tag}(server:grpc.Server,handler:({tag}Server) -> grpc.Status) {{
+    {describe}
+    server.Register("{path}",(s:grpc.Stream) => handler({tag}Server{{stream:s}}))
+}}"""
+        )
+    out.extend([f"def {service.name}Client {{", *methods, "}"])
+    return "\n".join(out)
 
 
 def generate(file):
-    if file.syntax != "proto3" or file.enum_type or file.extension or file.dependency:
-        raise ValueError("expected a self-contained proto3 file without enums or extensions")
+    if file.syntax != "proto3" or file.extension or file.dependency:
+        raise ValueError("expected a self-contained proto3 file without extensions")
     parts = ["// Generated by protoc-gen-lin. Do not edit."]
-    if file.service:
-        parts.append("import tls.grpc")
-    if any(f.type == F.TYPE_STRING for m in file.message_type for f in m.field):
-        parts.append("import std.strings")
     prefix = file.package + "." if file.package else ""
     names = {}
+    messages = {}
+
+    def collect(desc, parent, scope):
+        full = parent + desc.name
+        name = scope + desc.name
+        if name in RESERVED or name in names.values():
+            raise ValueError(f"reserved or duplicate Lin type: {name}")
+        names[full] = name
+        messages[full] = desc
+        for child in desc.nested_type:
+            collect(child, full + ".", name + "_")
+
     for desc in file.message_type:
-        names["." + prefix + desc.name] = desc.name
-        parts.append(message(desc))
-    for service in file.service:
-        for method in service.method:
-            if method.client_streaming or method.server_streaming:
-                raise ValueError(f"{service.name}.{method.name}: only unary RPCs are supported")
-            req, res = names[method.input_type], names[method.output_type]
-            path = f"/{prefix}{service.name}/{method.name}"
-            parts.append(f"""pub fun {service.name}_{method.name}(host: String, port: I64, caFile: String, request: {req}) -> {res} ! String {{
-    let data = try grpc.Unary(host, port, caFile, "{path}", request.Encode())
-    {res}.Decode(data)
-}}""")
+        collect(desc, "." + prefix, "")
+    types = {f.type for m in messages.values() for f in m.field}
+    if file.service:
+        parts.append("import tls.grpc")
+    if F.TYPE_STRING in types:
+        parts.append("import std.strings")
+    if types & {F.TYPE_FLOAT, F.TYPE_DOUBLE}:
+        parts.append("import core.mem")
+    for full, desc in messages.items():
+        parts.append(message(desc, names, full))
+    if file.service:
+        file.ClearField("source_code_info")
+        encoded = base64.b64encode(file.SerializeToString()).decode("ascii")
+        symbols = [k.lstrip(".") for k in names] + [
+            prefix + s.name for s in file.service
+        ]
+        symbols.extend(
+            prefix + s.name + "." + m.name for s in file.service for m in s.method
+        )
+        describe = f'server.Describe({json.dumps(file.name)}, "{encoded}", {json.dumps(symbols)})'
+        for service in file.service:
+            parts.append(bindings(service, names, prefix, describe))
     return "\n\n".join(parts) + "\n"
 
 
 def main():
     request = plugin_pb2.CodeGeneratorRequest.FromString(sys.stdin.buffer.read())
     response = plugin_pb2.CodeGeneratorResponse()
+    response.supported_features = (
+        plugin_pb2.CodeGeneratorResponse.FEATURE_PROTO3_OPTIONAL
+    )
     files = {f.name: f for f in request.proto_file}
     emitted = set()
     try:

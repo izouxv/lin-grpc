@@ -1,0 +1,20 @@
+import tls.testpb
+import std.encoding
+import std.os
+
+pub fun Main() -> I64 {
+	let input = encoding.HexDecode(os.Env("PROTO")).Ok() ?? ""
+	if input == "" { return 1 }
+	let msg = match testpb.Numbers.Decode(input) {
+		.Ok(v) => v
+		.Err(e) => {
+			Println(e)
+			return 2
+		}
+	}
+	if msg.delta.Len() != 3 || msg.delta[0] != -12 || msg.wide != -10000000000 || msg.small != -90 || msg.big != -12345678901 || msg.word != 123 || msg.number != 9876543210 || msg.ratio != 1.5f32 || msg.value != -3.125 || msg.kind != 1 || msg.flags.Len() != 2 || !msg.flags[0] || msg.flags[1] || msg.labels[0] != "你好" || msg.explicit_zero ?? -1 != 0 || msg.child == .None || msg.counts[0].value != 17 {
+		return 3
+	}
+	Println(encoding.HexEncode(msg.Encode()))
+	0
+}

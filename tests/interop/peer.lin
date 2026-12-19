@@ -1,0 +1,289 @@
+import tls.grpc
+import tls.testpb
+import std.os
+import std.time
+import std.strings
+import std.net
+
+fun Config() -> grpc.Context {
+	var ctx = grpc.Context.New()
+	ctx.compress = true
+	ctx.TimeoutMillis(8000)
+	ctx
+}
+
+fun Echo(r: testpb.TransferEchoServer, x: testpb.Chunk) -> grpc.Status {
+	if x.data == "reject" { return grpc.Error(3, "bad + 请求") }
+	if !r.stream.context.compress { return grpc.Error(3, "missing gzip") }
+	for pair in r.stream.context.metadata {
+		if pair.0 == "trace-bin" {
+			r.stream.context.headers.Push(.("seen-bin", pair.1))
+		}
+	}
+	r.stream.context.trailers.Push(.("done", "yes"))
+	if let .Err(e) = r.Send(x) {
+		return e
+	}
+	grpc.OK()
+}
+
+fun Expand(r: testpb.TransferExpandServer) -> grpc.Status {
+	let x = match r.Recv() {
+		.Ok(v) => v
+		.Err(e) => {
+			return e
+		}
+	}
+	if let .Err(e) = r.Send(x) {
+		return e
+	}
+	if let .Err(e) = r.Send(x) {
+		return e
+	}
+	grpc.OK()
+}
+
+fun Collect(r: testpb.TransferCollectServer) -> grpc.Status {
+	let buf = StringBuilder.New()
+	for {
+		let msg = match r.Recv() {
+			.Ok(v) => v
+			.Err(e) => {
+				return e
+			}
+		}
+		if let .Some(v) = msg {
+			buf.Append(v.data)
+		} else {
+			break
+		}
+	}
+	if let .Err(e) = r.Send(testpb.Chunk{ data: buf.Build() }) {
+		return e
+	}
+	grpc.OK()
+}
+
+fun Chat(r: testpb.TransferChatServer) -> grpc.Status {
+	for {
+		let msg = match r.Recv() {
+			.Ok(v) => v
+			.Err(e) => {
+				return e
+			}
+		}
+		if let .Some(v) = msg {
+			if let .Err(e) = r.Send(v) {
+				return e
+			}
+		} else {
+			break
+		}
+	}
+	grpc.OK()
+}
+
+fun Client(port: I64) -> Unit ! grpc.Status {
+	var conn = grpc.ClientConn.New("127.0.0.1", port, os.Env("CERT"))
+	conn.plain = os.Env("CERT") == ""
+	defer {
+		conn.Close()
+	}
+	let called = box 0
+	conn.interceptors.Push((ctx: grpc.Context, path: String) => {
+		*called += 1
+		if path == "/denied" { return grpc.Error(7, "denied") }
+		grpc.OK()
+	})
+	let c = testpb.TransferClient{ conn: conn }
+	let x = testpb.Chunk{ data: "abc".Repeat(25000) }
+	let ctx = Config()
+	ctx.metadata.Push(.("trace-bin", "你好"))
+	let y = try c.Echo(ctx, x)
+	if x.data != y.data || ctx.headers.Len() == 0 || ctx.headers[0].1 != "你好" || ctx.trailers.Len() == 0 || ctx.trailers[0].1 != "yes" {
+		return .Err(grpc.Error(13, "metadata or echo mismatch"))
+	}
+	Println("PASS unary gzip and metadata")
+	let a = try c.Expand(Config(), x)
+	for i in [1, 2] {
+		let v = try a.Recv()
+		if (v ?? testpb.Chunk{ data: "" }).data != x.data {
+			return .Err(grpc.Error(13, "expand " + I64ToString(i)))
+		}
+	}
+	if try a.Recv() != .None { return .Err(grpc.Error(13, "missing EOF")) }
+	let b = try c.Collect(Config())
+	try b.Send(x)
+	try b.Send(x)
+	try b.CloseSend()
+	let merged = try b.Recv()
+	if merged.data != x.data + x.data {
+		return .Err(grpc.Error(13, "collect mismatch"))
+	}
+	let independent = try c.Chat(grpc.Context.New())
+	let sent = Channel[I64].New(1)
+	_ = spawn {
+		var count = 0
+		for count < 5 {
+			if independent.Send(x).Ok() == .None { break }
+			count += 1
+		}
+		_ = independent.CloseSend()
+		_ = sent <- count
+	}
+	var received = 0
+	for {
+		let msg = try independent.Recv()
+		if let .Some(item) = msg {
+			if item.data != x.data { return .Err(grpc.Error(13, "concurrent mismatch")) }
+			received += 1
+		} else {
+			break
+		}
+	}
+	if received != 5 || <-sent ?? 0 != 5 {
+		return .Err(grpc.Error(13, "short concurrent stream"))
+	}
+	let empty = try c.Echo(Config(), testpb.Chunk{ data: "" })
+	if empty.data != "" { return .Err(grpc.Error(13, "empty response")) }
+	Println("PASS concurrent read/write, uncompressed flow control and empty message")
+	let d = try c.Chat(Config())
+	try d.Send(x)
+	let first = try d.Recv()
+	if (first ?? testpb.Chunk{ data: "" }).data != x.data {
+		return .Err(grpc.Error(13, "chat mismatch"))
+	}
+	match c.Echo(Config(), testpb.Chunk{ data: "reject" }) {
+		.Err(st) => {
+			if st.code != 3 || st.message != "bad + 请求" { return .Err(st) }
+		}
+		.Ok(_) => {
+			return .Err(grpc.Error(13, "expected status"))
+		}
+	}
+	try d.Send(x)
+	try d.CloseSend()
+	let last = try d.Recv()
+	if (last ?? testpb.Chunk{ data: "" }).data != x.data || try d.Recv() != .None {
+		return .Err(grpc.Error(13, "bad chat EOF"))
+	}
+	Println("PASS streaming, multiplex, status")
+	var small = Config()
+	small.limit = 2048
+	match c.Echo(small, testpb.Chunk{ data: "big" }) {
+		.Err(e) => {
+			if e.code != 8 { return .Err(e) }
+		}
+		.Ok(_) => {
+			return .Err(grpc.Error(13, "accepted oversized response"))
+		}
+	}
+	var short = Config()
+	short.TimeoutMillis(40)
+	match c.Echo(short, testpb.Chunk{ data: "slow" }) {
+		.Err(e) => {
+			if e.code != 4 { return .Err(e) }
+		}
+		.Ok(_) => {
+			return .Err(grpc.Error(13, "ignored timeout"))
+		}
+	}
+	var retry = Config()
+	retry.idempotent = true
+	retry.attempts = 2
+	let result = try c.Echo(retry, testpb.Chunk{ data: "retry" })
+	if result.data != "retry" { return .Err(grpc.Error(13, "retry failed")) }
+	let cancel = Config()
+	let pending = try c.Chat(cancel)
+	cancel.Cancel()
+	match pending.Recv() {
+		.Err(st) => {
+			if st.code != 1 { return .Err(st) }
+		}
+		.Ok(_) => {
+			return .Err(grpc.Error(13, "cancel failed"))
+		}
+	}
+	if *called < 2 { return .Err(grpc.Error(13, "client interceptor not called")) }
+	let other = I64.Parse(os.Env("OTHER")) ?? 0
+	var balanced = grpc.ClientConn.New("127.0.0.1", port, os.Env("CERT"))
+	balanced.targets.Push(.("127.0.0.1", other))
+	balanced.plain = conn.plain
+	balanced.policy = "round_robin"
+	defer {
+		balanced.Close()
+	}
+	let rr = testpb.TransferClient{ conn: balanced }
+	for expected in [port, other, port] {
+		let id = try rr.Echo(Config(), testpb.Chunk{ data: "id" })
+		if id.data != I64ToString(expected) {
+			return .Err(grpc.Error(13, "wrong endpoint"))
+		}
+	}
+	if !conn.plain {
+		let silent = I64.Parse(os.Env("SILENT")) ?? 0
+		let stalled = grpc.ClientConn.New("127.0.0.1", silent, os.Env("CERT"))
+		defer {
+			stalled.Close()
+		}
+		var deadline = Config()
+		deadline.TimeoutMillis(75)
+		match stalled.Invoke(deadline, "/test.Transfer/Echo", "") {
+			.Err(e) => {
+				if e.code != 4 { return .Err(e) }
+			}
+			.Ok(_) => {
+				return .Err(grpc.Error(13, "ignored handshake timeout"))
+			}
+		}
+	}
+	Println("PASS bounded gzip, deadlines, retry, cancellation, interceptor and round_robin")
+	.Ok(.())
+}
+
+pub fun Main() -> I64 {
+	let port = I64.Parse(os.Env("PORT")) ?? 0
+	if port == 0 {
+		var server = grpc.Server.New(os.Env("CERT"), os.Env("KEY"))
+		server.plain = os.Env("CERT") == ""
+		server.interceptors.Push((s: grpc.Stream, next: grpc.Handler) => {
+			s.context.trailers.Push(.("intercepted", "yes"))
+			next(s)
+		})
+		testpb.RegisterTransferEcho(server, (r: testpb.TransferEchoServer) => {
+			let x = match r.Recv() {
+				.Ok(v) => v
+				.Err(e) => {
+					return e
+				}
+			}
+			if x.data == "drain" {
+				_ = spawn { server.GracefulStop() }
+				time.SleepMillis(20)
+			}
+			Echo(r, x)
+		})
+		testpb.RegisterTransferExpand(server, Expand)
+		testpb.RegisterTransferCollect(server, Collect)
+		testpb.RegisterTransferChat(server, Chat)
+		server.EnableHealth()
+		server.EnableReflection()
+		let l = match net.TcpListener.Listen("127.0.0.1", 0) {
+			.Ok(v) => v
+			.Err(_) => {
+				return 2
+			}
+		}
+		Println(l.Port())
+		os.FlushStdout()
+		if server.Serve(l).Ok() == .None { return 3 }
+		return 0
+	}
+	match Client(port) {
+		.Ok(_) => 0
+		.Err(st) => {
+			Println(I64ToString(st.code) + " " + st.message)
+			1
+		}
+	}
+}

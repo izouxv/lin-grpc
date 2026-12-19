@@ -1,0 +1,203 @@
+import std.net
+import std.time
+import std.strings
+import std.sync
+import tls.http2
+
+pub type Handler = (Stream) -> Status
+
+pub struct Server {
+	pub plain: Bool
+	pub limit: I64
+	pub interceptors: List[(Stream, Handler) -> Status]
+	cert: String
+	key: String
+	methods: Map[String, Handler]
+	listener: Mutex[?net.TcpListener]
+	stopped: Mutex[Bool]
+	sessions: Mutex[Map[I64, http2.Session]]
+	files: Map[String, String]
+	symbols: Map[String, String]
+	health: Mutex[Map[String, I64]]
+	drained: Channel[I64]
+	active: sync.WaitGroup
+}
+
+fun ApplyTimeout(var ctx: Context, value: String) -> Bool {
+	if value == "" { return true }
+	if value.Len() < 2 || value.Len() > 9 { return false }
+	let unit = value.Slice(value.Len() - 1, value.Len())
+	let scale = if unit == "n" {
+		1
+	} else if unit == "u" {
+		1000
+	} else if unit == "m" {
+		1000000
+	} else if unit == "S" {
+		1000000000
+	} else if unit == "M" {
+		60000000000
+	} else if unit == "H" {
+		3600000000000
+	} else {
+		0
+	}
+	let n = I64.Parse(value.Slice(0, value.Len() - 1)) ?? -1
+	if scale == 0 || n < 0 { return false }
+	let now = time.NowNanos()
+	ctx.deadline = if n > (9223372036854775807 - now) / scale { 9223372036854775807 } else { now + n * scale }
+	true
+}
+
+fun Wrap(hook: (Stream, Handler) -> Status, next: Handler) -> Handler {
+	(s: Stream) => hook(s, next)
+}
+
+def Server {
+	pub fun New(certFile: String, keyFile: String) -> Server {
+		let links: Map[I64, http2.Session] = [:]
+		let values: Map[String, I64] = [:]
+		Server{
+			drained: Channel[I64].New(1)
+			files: [:]
+			symbols: [:]
+			health: Mutex[Map[String, I64]].New(values)
+			plain: false
+			limit: 4194304
+			cert: certFile
+			key: keyFile
+			interceptors: []
+			methods: [:]
+			listener: Mutex[?net.TcpListener].New(Option[net.TcpListener].None)
+			stopped: Mutex[Bool].New(false)
+			sessions: Mutex[Map[I64, http2.Session]].New(links)
+			active: sync.WaitGroup.New()
+		}
+	}
+
+	pub fun Register(self, path: String, handler: Handler) {
+		self.methods.Set(path, handler)
+	}
+
+	fun Dispatch(self, w: http2.Wire) {
+		let p = match w.Receive() {
+			.Ok(part) => part
+			.Err(_) => {
+				return
+			}
+		}
+		let path = Field(p.fields, ":path")
+		let codec = Field(p.fields, "grpc-encoding")
+		var ctx = Context.New()
+		ctx.limit = self.limit
+		for item in Field(p.fields, "grpc-accept-encoding").Split(",") {
+			if item.Trim() == "gzip" && codec == "gzip" {
+				ctx.compress = true
+			}
+		}
+		let valid = ApplyTimeout(var ctx, Field(p.fields, "grpc-timeout"))
+		let s = NewStream(w, ctx, path, true, codec, p.end)
+		if !valid || Field(p.fields, ":method") != "POST" || !IsGrpc(Field(p.fields, "content-type")) {
+			s.Finish(Error(3, "invalid request"))
+			return
+		}
+		if codec != "" && codec != "identity" && codec != "gzip" {
+			s.Finish(Error(12, "unsupported compression"))
+			return
+		}
+		if ReadMetadata(p.fields, ctx.metadata).Ok() == .None {
+			s.Finish(Error(3, "invalid metadata"))
+			return
+		}
+		var handler = match self.methods.Get(path) {
+			.Some(h) => h
+			.None => {
+				s.Finish(Error(12, "unknown method"))
+				return
+			}
+		}
+		var i = self.interceptors.Len()
+		for i > 0 {
+			i -= 1
+			handler = Wrap(self.interceptors[i], handler)
+		}
+		let st = handler(s)
+		let finalStatus = ctx.Status()
+		s.Finish(if finalStatus.code != 0 { finalStatus } else { st })
+	}
+
+	fun Handle(self, socket: net.TcpStream, id: I64) {
+		defer {
+			self.active.Done()
+		}
+		let dispatch = (w: http2.Wire) => { self.Dispatch(w) }
+		let link = match http2.Accept(socket, self.cert, self.key, self.plain, dispatch) {
+			.Ok(v) => v
+			.Err(_) => {
+				return
+			}
+		}
+		self.sessions.With((links) => { (*links).Set(id, link) })
+		if self.stopped.Get() {
+			link.Drain()
+		}
+		link.Wait()
+		self.sessions.With((links) => {
+			_ = (*links).Delete(id)
+		})
+	}
+
+	pub fun Serve(self, listener: net.TcpListener) -> Unit ! String {
+		// Only Serve waits on WaitGroup. Closing drained notifies all stop callers.
+		var done = self.drained
+		defer {
+			done.Close()
+		}
+		self.listener.Set(.Some(listener))
+		defer {
+			self.CloseListener()
+		}
+		if self.stopped.Get() {
+			self.CloseListener()
+		}
+		var n = 0
+		for !self.stopped.Get() {
+			match listener.Accept() {
+				.Ok(socket) => {
+					n += 1
+					let id = n
+					self.active.Add(1)
+					_ = spawn { self.Handle(socket, id) }
+				}
+				.Err(e) => {
+					if !self.stopped.Get() { return .Err(e) }
+					break
+				}
+			}
+		}
+		self.active.Wait()
+		.Ok(.())
+	}
+
+	fun CloseListener(self) {
+		self.listener.With((slot) => {
+			if let .Some(l) = *slot {
+				var owned = l
+				owned.Close()
+				*slot = .None
+			}
+		})
+	}
+
+	pub fun GracefulStop(self) {
+		self.stopped.Set(true)
+		if self.listener.Get() == .None { return }
+		self.CloseListener()
+		self.sessions.With((links) => {
+			for _, link in *links {
+				link.Drain()
+			}
+		})
+		_ = <-self.drained
+	}
+}

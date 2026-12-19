@@ -1,0 +1,10 @@
+syntax = "proto3";
+package test;
+option go_package = "example.org/interop/pb";
+message Chunk { bytes data = 1; }
+service Transfer {
+  rpc Echo(Chunk) returns (Chunk);
+  rpc Expand(Chunk) returns (stream Chunk);
+  rpc Collect(stream Chunk) returns (Chunk);
+  rpc Chat(stream Chunk) returns (stream Chunk);
+}

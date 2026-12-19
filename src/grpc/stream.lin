@@ -1,0 +1,352 @@
+//! A context belongs to one RPC. One sender and one receiver may run concurrently.
+import tls.http2
+import tls.grpc.gzip
+import std.time
+import std.strings
+import std.encoding
+
+pub type Metadata = List[struct(String, String)]
+
+pub struct Status {
+	pub code: I64
+	pub message: String
+}
+
+pub fun Error(code: I64, message: String) -> Status {
+	Status{ code: code; message: message }
+}
+
+pub fun OK() -> Status {
+	Error(0, "")
+}
+
+pub struct Context {
+	pub metadata: Metadata
+	pub headers: Metadata
+	pub trailers: Metadata
+	pub compress: Bool
+	pub limit: I64
+	pub deadline: I64
+	pub attempts: I64
+	pub idempotent: Bool
+	committed: Mutex[Bool]
+	cancelled: Mutex[Bool]
+}
+
+def Context {
+	pub fun New() -> Context {
+		Context{
+			metadata: []
+			headers: []
+			trailers: []
+			compress: false
+			limit: 4194304
+			deadline: 0
+			attempts: 1
+			idempotent: false
+			committed: Mutex[Bool].New(false)
+			cancelled: Mutex[Bool].New(false)
+		}
+	}
+
+	pub fun Cancel(self) {
+		self.cancelled.Set(true)
+	}
+
+	pub fun TimeoutMillis(var self, ms: I64) {
+		let now = time.NowNanos()
+		self.deadline = if ms <= 0 {
+			now
+		} else if ms > (9223372036854775807 - now) / 1000000 {
+			9223372036854775807
+		} else {
+			now + ms * 1000000
+		}
+	}
+
+	pub fun Status(self) -> Status {
+		if self.cancelled.Get() { return Error(1, "cancelled") }
+		if self.deadline != 0 && time.NowNanos() >= self.deadline {
+			return Error(4, "deadline exceeded")
+		}
+		OK()
+	}
+}
+
+fun Field(fields: Metadata, key: String) -> String {
+	for pair in fields {
+		if pair.0 == key { return pair.1 }
+	}
+	""
+}
+
+fun Reserved(k: String) -> Bool {
+	k.StartsWith(":") || k.StartsWith("grpc-") || k == "te" || k == "content-type" || k == "user-agent" || k == "host"
+}
+
+fun AddMetadata(fields: Metadata, md: Metadata) -> Unit ! Status {
+	for pair in md {
+		let k = pair.0
+		if k == "" || Reserved(k) { return .Err(Error(3, "reserved metadata key")) }
+		var i = 0
+		for i < k.Len() {
+			let b = k.ByteAt(i)
+			if !(b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 45 || b == 46 || b == 95) {
+				return .Err(Error(3, "invalid metadata key"))
+			}
+			i += 1
+		}
+		let value = if k.EndsWith("-bin") { encoding.Base64Encode(pair.1) } else { pair.1 }
+		i = 0
+		for i < value.Len() {
+			if value.ByteAt(i) < 32 || value.ByteAt(i) > 126 {
+				return .Err(Error(3, "invalid metadata value"))
+			}
+			i += 1
+		}
+		fields.Push(.(k, value))
+	}
+	.Ok(.())
+}
+
+fun ReadMetadata(fields: Metadata, md: Metadata) -> Unit ! Status {
+	for pair in fields {
+		if Reserved(pair.0) { continue }
+		if pair.0.EndsWith("-bin") {
+			for item in pair.1.Split(",") {
+				match encoding.Base64Decode(item.Trim()) {
+					.Ok(raw) => md.Push(.(pair.0, raw))
+					.Err(_) => {
+						return .Err(Error(13, "invalid binary metadata"))
+					}
+				}
+			}
+		} else {
+			md.Push(pair)
+		}
+	}
+	.Ok(.())
+}
+
+fun IsGrpc(typ: String) -> Bool {
+	typ == "application/grpc" || typ == "application/grpc+proto"
+}
+
+struct ReadState {
+	pending: String
+	offset: I64
+	end: Bool
+	initial: Bool
+	codec: String
+	status: Status
+}
+
+struct WriteState {
+	started: Bool
+	ended: Bool
+}
+
+pub struct Stream {
+	pub context: Context
+	pub path: String
+	wire: http2.Wire
+	server: Bool
+	input: ^ReadState
+	output: ^WriteState
+}
+
+fun NewStream(w: http2.Wire, ctx: Context, path: String, server: Bool, codec: String, end: Bool) -> Stream {
+	let s = Stream{
+		context: ctx
+		path: path
+		wire: w
+		server: server
+		input: box ReadState{
+		pending: ""
+		offset: 0
+		end: end
+		initial: server
+		codec: codec
+		status: if server { OK() } else { Error(2, "missing grpc-status") }
+	}
+		output: box WriteState{ started: !server; ended: false }
+	}
+	_ = spawn {
+		for !w.Closed() {
+			if ctx.Status().code != 0 {
+				w.Cancel()
+				break
+			}
+			time.SleepMillis(2)
+		}
+		if server && w.Closed() {
+			ctx.Cancel()
+		}
+	}
+	s
+}
+
+def Stream {
+	pub fun Cancel(self) {
+		self.context.Cancel()
+		self.wire.Cancel()
+	}
+
+	pub fun Done(self) -> Bool {
+		self.wire.Closed() || self.context.Status().code != 0
+	}
+
+	fun Lost(self) -> Status {
+		let st = self.context.Status()
+		if st.code != 0 { return st }
+		if self.server { return Error(1, "cancelled") }
+		Error(14, "stream closed")
+	}
+
+	fun Start(self) -> Unit ! Status {
+		if self.output.started { return .Ok(.()) }
+		let fields: Metadata = [.(":status", "200"), .("content-type", "application/grpc"), .("grpc-accept-encoding", "gzip")]
+		if self.context.compress {
+			fields.Push(.("grpc-encoding", "gzip"))
+		}
+		try AddMetadata(fields, self.context.headers)
+		if !self.wire.Respond(fields) { return .Err(self.Lost()) }
+		self.output.started = true
+		.Ok(.())
+	}
+
+	pub fun Send(self, data: String) -> Unit ! Status {
+		let st = self.context.Status()
+		if st.code != 0 { return .Err(st) }
+		if self.output.ended { return .Err(Error(9, "send after close")) }
+		if data.Len() > 0xffffffff { return .Err(Error(8, "message too large")) }
+		try self.Start()
+		let compressed = self.context.compress && data.Len() > 0
+		let payload = if compressed { gzip.Compress(data) } else { data }
+		if payload.Len() > 0xffffffff { return .Err(Error(8, "message too large")) }
+		if !self.wire.Send(Envelope(payload, compressed)) { return .Err(self.Lost()) }
+		.Ok(.())
+	}
+
+	pub fun CloseSend(self) -> Unit ! Status {
+		if self.server { return .Err(Error(9, "server returns status to finish")) }
+		if self.output.ended { return .Ok(.()) }
+		self.output.ended = true
+		if !self.wire.End([]) && !self.wire.Closed() { return .Err(self.Lost()) }
+		.Ok(.())
+	}
+
+	fun Finish(self, st: Status) {
+		if self.output.ended { return }
+		self.output.ended = true
+		if self.Start().Ok() == .None {
+			self.wire.Cancel()
+			return
+		}
+		let fields: Metadata = []
+		var status = st
+		if AddMetadata(fields, self.context.trailers).Ok() == .None {
+			status = Error(13, "invalid trailers")
+		}
+		fields.Push(.("grpc-status", I64ToString(status.code)))
+		if status.message != "" {
+			fields.Push(.("grpc-message", encoding.UrlEncode(status.message)))
+		}
+		_ = self.wire.End(fields)
+	}
+
+	fun ReadPart(self) -> Unit ! Status {
+		let r = self.input
+		let p = match self.wire.Receive() {
+			.Ok(part) => part
+			.Err(_) => {
+				return .Err(self.Lost())
+			}
+		}
+		r.pending = p.bytes
+		r.offset = 0
+		r.end = p.end
+		if !self.server && p.fields.Len() > 0 {
+			if !r.initial {
+				if Field(p.fields, ":status") != "200" || !IsGrpc(Field(p.fields, "content-type")) {
+					return .Err(Error(13, "invalid gRPC response"))
+				}
+				r.initial = true
+				r.codec = Field(p.fields, "grpc-encoding")
+			}
+			if p.end {
+				try ReadMetadata(p.fields, self.context.trailers)
+				let code = I64.Parse(Field(p.fields, "grpc-status")) ?? 2
+				let msg = Field(p.fields, "grpc-message")
+				r.status = Error(code, encoding.UrlDecode(msg.Replace("+", "%2B")).Ok() ?? msg)
+			} else {
+				self.context.committed.Set(true)
+				try ReadMetadata(p.fields, self.context.headers)
+			}
+		}
+		.Ok(.())
+	}
+
+	fun Take(self, n: I64) -> String ! Status {
+		let r = self.input
+		let buf = StringBuilder.New()
+		for buf.Len() < n {
+			let available = r.pending.Len() - r.offset
+			if available == 0 {
+				if r.end { return .Err(Error(13, "truncated message")) }
+				try self.ReadPart()
+				continue
+			}
+			let left = n - buf.Len()
+			let count = if left < available { left } else { available }
+			buf.Append(r.pending.Slice(r.offset, r.offset + count))
+			r.offset += count
+		}
+		.Ok(buf.Build())
+	}
+
+	fun ReadMessage(self) -> ?String ! Status {
+		let st = self.context.Status()
+		if st.code != 0 { return .Err(st) }
+		let r = self.input
+		for r.offset == r.pending.Len() {
+			if r.end {
+				if r.status.code != 0 { return .Err(r.status) }
+				return .Ok(.None)
+			}
+			try self.ReadPart()
+		}
+		let head = try self.Take(5)
+		let flag = head.ByteAt(0)
+		if flag > 1 { return .Err(Error(13, "invalid compressed flag")) }
+		let n = Size(head)
+		if n > self.context.limit { return .Err(Error(8, "message too large")) }
+		let body = try self.Take(n)
+		if flag == 0 { return .Ok(.Some(body)) }
+		if r.codec != "gzip" { return .Err(Error(12, "unsupported compression")) }
+		match gzip.Decompress(body, self.context.limit) {
+			.Ok(v) => .Ok(.Some(v))
+			.Err(e) => .Err(Error(if e == "gzip: message too large" { 8 } else { 13 }, e))
+		}
+	}
+
+	pub fun Recv(self) -> ?String ! Status {
+		match self.ReadMessage() {
+			.Ok(v) => .Ok(v)
+			.Err(e) => {
+				if !self.server {
+					self.wire.Cancel()
+				}
+				.Err(e)
+			}
+		}
+	}
+
+	pub fun One(self) -> String ! Status {
+		let first = try self.Recv()
+		if let .Some(data) = first {
+			if try self.Recv() == .None { return .Ok(data) }
+		}
+		.Err(Error(13, "expected exactly one message"))
+	}
+}

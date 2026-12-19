@@ -1,0 +1,20 @@
+syntax="proto3";
+package test;
+enum Kind { UNKNOWN = 0; READY = 1; }
+message Numbers {
+  message Sub { string s = 1; }
+  repeated sint32 delta = 1;
+  sint64 wide = 2;
+  sfixed32 small = 3;
+  sfixed64 big = 4;
+  fixed32 word = 5;
+  fixed64 number = 6;
+  float ratio = 7;
+  double value = 8;
+  Kind kind = 9;
+  repeated bool flags = 10;
+  repeated string labels = 11;
+  optional int32 explicit_zero = 12;
+  Sub child = 13;
+  map<string, int32> counts = 14;
+}

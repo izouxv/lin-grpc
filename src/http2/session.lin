@@ -1,0 +1,561 @@
+//! Persistent HTTP/2 transport. Only RunSession touches nghttp2 and the TLS engine.
+import tls
+import std.net
+import std.ffi
+import core.mem
+
+internal type Fields = List[struct(String, String)]
+
+internal struct Part {
+	pub fields: Fields
+	pub bytes: String
+	pub end: Bool
+}
+
+struct Pipe {
+	incoming: Channel[Part]
+	done: Channel[I64]
+	failure: Mutex[String]
+	ack: Channel[I64]
+}
+
+enum Op {
+	Packet(String)
+	Start(^Pipe, Fields)
+	Headers(I32, Fields)
+	Data(I32, String)
+	End(I32, Fields)
+	Reset(I32)
+	Drain
+	Stop
+}
+
+internal struct Session {
+	ops: Channel[Op]
+	done: Channel[I64]
+}
+
+internal struct Wire {
+	id: I32
+	pipe: ^Pipe
+	session: Session
+}
+
+struct Flow {
+	pipe: ^Pipe
+	fields: Fields
+	size: I64
+	dispatched: Bool
+	pending: String
+	offset: I64
+	ending: Bool
+	trailers: Fields
+}
+
+struct Owner {
+	server: Bool
+	dispatch: (Wire) -> Unit
+	link: Session
+	flows: Map[I32, ^Flow]
+	last: I32
+	draining: Bool
+}
+
+fun NewPipe() -> ^Pipe {
+	box Pipe{
+		incoming: Channel[Part].New(512)
+		done: Channel[I64].New(1)
+		failure: Mutex[String].New("")
+		ack: Channel[I64].New(1)
+	}
+}
+
+fun NewFlow(pipe: ^Pipe) -> ^Flow {
+	box Flow{
+		pipe: pipe
+		fields: []
+		size: 0
+		dispatched: false
+		pending: ""
+		offset: 0
+		ending: false
+		trailers: []
+	}
+}
+
+fun FinishPipe(p: ^Pipe, reason: String) {
+	if p.done.IsClosed() { return }
+	p.failure.Set(reason)
+	p.incoming.Close()
+	p.done.Close()
+	p.ack.Close()
+}
+
+fun Wake(link: Session, op: Op) -> Bool {
+	if link.done.IsClosed() { return false }
+	select {
+		link.ops <- op {
+			true
+		}
+		<-link.done {
+			false
+		}
+	}
+}
+
+def Session {
+	internal fun Closed(self) -> Bool {
+		self.done.IsClosed()
+	}
+
+	internal fun Stop(self) {
+		_ = Wake(self, .Stop)
+	}
+
+	internal fun Drain(self) {
+		_ = Wake(self, .Drain)
+	}
+
+	internal fun Wait(self) {
+		_ = <-self.done
+	}
+
+	internal fun Open(self, fields: Fields) -> Wire ! String {
+		let p = NewPipe()
+		if !Wake(self, .Start(p, fields)) { return .Err("http2: connection closed") }
+		let id = select {
+			let value = <-p.ack {
+				value ?? 0
+			}
+			<-self.done {
+				0
+			}
+		}
+		if id <= 0 { return .Err("http2: cannot open stream") }
+		.Ok(Wire{ id: id as I32; pipe: p; session: self })
+	}
+}
+
+def Wire {
+	internal fun Closed(self) -> Bool {
+		self.pipe.done.IsClosed()
+	}
+
+	internal fun Cancel(self) {
+		if !self.Closed() {
+			_ = Wake(self.session, .Reset(self.id))
+		}
+	}
+
+	internal fun Receive(self) -> Part ! String {
+		match <-self.pipe.incoming {
+			.Some(part) => .Ok(part)
+			.None => {
+				let err = self.pipe.failure.Get()
+				.Err(if err == "" { "http2: stream closed" } else { err })
+			}
+		}
+	}
+
+	internal fun Respond(self, fields: Fields) -> Bool {
+		!self.Closed() && Wake(self.session, .Headers(self.id, fields))
+	}
+
+	internal fun Send(self, data: String) -> Bool {
+		if self.Closed() || !Wake(self.session, .Data(self.id, data)) { return false }
+		<-self.pipe.ack ?? 0 == 1
+	}
+
+	internal fun End(self, fields: Fields) -> Bool {
+		!self.Closed() && Wake(self.session, .End(self.id, fields))
+	}
+}
+
+fun Enqueue(x: ^Owner, id: I32, f: ^Flow, part: Part, h: USize) {
+	match f.pipe.incoming.TrySend(part) {
+		.Ok => {}
+		_ => {
+			FinishPipe(f.pipe, "http2: receive queue limit")
+			unsafe {
+				_ = nghttp2_submit_rst_stream(h, 0, id, 11)
+			}
+		}
+	}
+}
+
+@Export("lin_mux_field")
+fun MuxField(h: USize, frame: *FrameHeader, key: *U8, n: USize, val: *U8, m: USize, flags: U8, user: U64) -> I32 {
+	let x = match ffi.GcHandle.FromRaw(user).Get[Owner]() {
+		.Some(v) => v
+		.None => {
+			return -902
+		}
+	}
+	let id = unsafe frame[0].streamId
+	if !x.flows.Has(id) {
+		if !x.server || x.draining || id <= x.last { return -521 }
+		x.last = id
+		x.flows.Set(id, NewFlow(NewPipe()))
+	}
+	let f = match x.flows.Get(id) {
+		.Some(v) => v
+		.None => {
+			return -902
+		}
+	}
+	f.size += n as I64 + m as I64 + 32
+	if f.size > 65536 { return -521 }
+	let name = unsafe ffi.StringFromBytes(key, n as I64)
+	let value = unsafe ffi.StringFromBytes(val, m as I64)
+	f.fields.Push(.(name, value))
+	0
+}
+
+@Export("lin_mux_frame")
+fun MuxFrame(h: USize, frame: *FrameHeader, user: U64) -> I32 {
+	let x = match ffi.GcHandle.FromRaw(user).Get[Owner]() {
+		.Some(v) => v
+		.None => {
+			return -902
+		}
+	}
+	let hd = unsafe frame[0]
+	if hd.kind == 7 {
+		x.draining = true
+		return 0
+	}
+	if hd.kind != 1 && hd.kind != 0 { return 0 }
+	let id = hd.streamId
+	let f = match x.flows.Get(id) {
+		.Some(v) => v
+		.None => {
+			return 0
+		}
+	}
+	let end = hd.flags & 1 != 0
+	if hd.kind == 1 || end {
+		Enqueue(x, id, f, Part{ fields: f.fields; bytes: ""; end: end }, h)
+		f.fields = []
+		if x.server && !f.dispatched {
+			f.dispatched = true
+			let dispatch = x.dispatch
+			let w = Wire{ id: id; pipe: f.pipe; session: x.link }
+			_ = spawn { dispatch(w) }
+		}
+	}
+	0
+}
+
+@Export("lin_mux_chunk")
+fun MuxChunk(h: USize, flags: U8, id: I32, bytes: *U8, n: USize, user: U64) -> I32 {
+	let x = match ffi.GcHandle.FromRaw(user).Get[Owner]() {
+		.Some(v) => v
+		.None => {
+			return -902
+		}
+	}
+	let f = match x.flows.Get(id) {
+		.Some(v) => v
+		.None => {
+			return 0
+		}
+	}
+	let data = unsafe ffi.StringFromBytes(bytes, n as I64)
+	Enqueue(x, id, f, Part{ fields: []; bytes: data; end: false }, h)
+	0
+}
+
+@Export("lin_mux_close")
+fun MuxClose(h: USize, id: I32, code: U32, user: U64) -> I32 {
+	let x = match ffi.GcHandle.FromRaw(user).Get[Owner]() {
+		.Some(v) => v
+		.None => {
+			return -902
+		}
+	}
+	if let .Some(f) = x.flows.Get(id) {
+		let why = if code == 0 {
+			""
+		} else if code == 8 {
+			"cancelled"
+		} else {
+			"http2: stream reset " + I64ToString(code as I64)
+		}
+		FinishPipe(f.pipe, why)
+		_ = x.flows.Delete(id)
+	}
+	0
+}
+
+@Export("lin_mux_provider")
+fun MuxProvider(h: USize, id: I32, buf: *U8, n: USize, flags: *U32, source: USize, user: U64) -> ISize {
+	let x = match ffi.GcHandle.FromRaw(user).Get[Owner]() {
+		.Some(v) => v
+		.None => {
+			return -902
+		}
+	}
+	let f = match x.flows.Get(id) {
+		.Some(v) => v
+		.None => {
+			return -902
+		}
+	}
+	let left = f.pending.Len() - f.offset
+	if left == 0 {
+		if !f.ending { // NGHTTP2_ERR_DEFERRED
+			return -508
+		}
+		unsafe {
+			flags[0] = 1
+		}
+		if x.server {
+			unsafe { // EOF | NO_END_STREAM, trailers carry END_STREAM.
+				flags[0] = 3
+			}
+			if SubmitFields(h, id, f.trailers, true) != 0 { return -902 }
+		}
+		return 0
+	}
+	let take = if left < n as I64 { left } else { n as I64 }
+	let part = f.pending.Slice(f.offset, f.offset + take)
+	fixed (part) {
+		unsafe mem.Copy(buf, part.AsPtr(), take)
+	}
+	f.offset += take
+	if take == left {
+		f.pending = ""
+		f.offset = 0
+		_ = f.pipe.ack.TrySend(1)
+	}
+	take as ISize
+}
+
+fun SubmitFields(h: USize, id: I32, fields: Fields, trailers: Bool) -> I32 {
+	unsafe {
+		let headers = ffi.AllocBytes(SizeOf[Header]() * fields.Len()) as *Header
+		defer {
+			ffi.Free(headers as *ffi.CVoid)
+		}
+		var i = 0
+		for item in fields {
+			let k = ffi.ToCString(item.0)
+			let v = ffi.ToCString(item.1)
+			defer {
+				ffi.Free(k as *ffi.CVoid)
+				ffi.Free(v as *ffi.CVoid)
+			}
+			headers[i] = Header{
+				name: k
+				value: v
+				nameLen: item.0.Len() as USize
+				valueLen: item.1.Len() as USize
+				flags: 0
+			}
+			i += 1
+		}
+		var data = Provider{ source: 0; read: ffi.CFunc.Of(MuxProvider).Addr() as USize }
+		let ptr = &data as USize
+		let size = fields.Len() as USize
+		if trailers { return nghttp2_submit_trailer(h, id, headers, size) }
+		if id == 0 { return nghttp2_submit_request(h, 0, headers, size, ptr, 0) }
+		return nghttp2_submit_response(h, id, headers, size, ptr)
+	}
+}
+
+fun Process(x: ^Owner, h: USize, op: Op, secure: ?tls.Stream) -> Bool {
+	match op {
+		.Stop => {
+			return false
+		}
+		.Drain => {
+			x.draining = true
+			unsafe {
+				_ = nghttp2_submit_goaway(h, 0, x.last, 0, 0, 0)
+			}
+		}
+		.Packet(input) => {
+			let packet = match secure {
+				.Some(conn) => match conn.DecodeRecords(input) {
+					.Err(_) => {
+						return false
+					}
+					.Ok(p) => p
+				}
+				.None => input
+			}
+			if packet.Len() > 0 {
+				let count = fixed (packet) { unsafe nghttp2_session_mem_recv(h, packet.AsPtr(), packet.Len() as USize) }
+				if count as I64 != packet.Len() { return false }
+			}
+		}
+		.Start(p, fields) => {
+			if x.draining {
+				FinishPipe(p, "http2: draining")
+			} else {
+				let id = SubmitFields(h, 0, fields, false)
+				if id <= 0 {
+					FinishPipe(p, "http2: refused")
+				} else {
+					x.flows.Set(id, NewFlow(p))
+					_ = p.ack.TrySend(id as I64)
+				}
+			}
+		}
+		.Headers(id, fields) => {
+			if x.flows.Has(id) && SubmitFields(h, id, fields, false) != 0 {
+				unsafe {
+					_ = nghttp2_submit_rst_stream(h, 0, id, 2)
+				}
+			}
+		}
+		.Data(id, bytes) => {
+			if let .Some(f) = x.flows.Get(id) {
+				if f.ending || f.pending != "" { return false }
+				f.pending = bytes
+				unsafe {
+					_ = nghttp2_session_resume_data(h, id)
+				}
+			}
+		}
+		.End(id, fields) => {
+			if let .Some(f) = x.flows.Get(id) {
+				f.ending = true
+				f.trailers = fields
+				unsafe {
+					_ = nghttp2_session_resume_data(h, id)
+				}
+			}
+		}
+		.Reset(id) => {
+			if let .Some(f) = x.flows.Get(id) {
+				FinishPipe(f.pipe, "cancelled")
+				unsafe {
+					_ = nghttp2_submit_rst_stream(h, 0, id, 8)
+				}
+			}
+		}
+	}
+	true
+}
+
+fun DrainOutput(h: USize, tcp: net.TcpStream, secure: ?tls.Stream) -> Bool {
+	for {
+		var data: USize = 0
+		let n = unsafe nghttp2_session_mem_send(h, &data)
+		if n == 0 { return true }
+		if n < 0 { return false }
+		let raw = unsafe ffi.StringFromBytes(data as *U8, n as I64)
+		match secure {
+			.Some(conn) => {
+				if conn.Write(raw).Ok() == .None { return false }
+			}
+			.None => {
+				var offset = 0
+				for offset < raw.Len() {
+					let sent = tcp.Send(raw.Slice(offset, raw.Len())).Ok() ?? 0
+					if sent <= 0 { return false }
+					offset += sent
+				}
+			}
+		}
+	}
+	false
+}
+
+fun RunSession(x: ^Owner, tcp: net.TcpStream, secure: ?tls.Stream) {
+	var owned = tcp
+	defer {
+		for _, f in x.flows {
+			FinishPipe(f.pipe, "http2: connection lost")
+		}
+		match secure {
+			.Some(conn) => conn.Close()
+			.None => owned.Close()
+		}
+		x.link.done.Close()
+	}
+	let handle = ffi.GcHandle.New(x)
+	defer {
+		_ = handle.Free()
+	}
+	var cb: USize = 0
+	var h: USize = 0
+	unsafe {
+		if nghttp2_session_callbacks_new(&cb) != 0 { return }
+		defer {
+			nghttp2_session_callbacks_del(cb)
+		}
+		nghttp2_session_callbacks_set_on_header_callback(cb, ffi.CFunc.Of(MuxField).Addr() as USize)
+		nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cb, ffi.CFunc.Of(MuxChunk).Addr() as USize)
+		nghttp2_session_callbacks_set_on_stream_close_callback(cb, ffi.CFunc.Of(MuxClose).Addr() as USize)
+		nghttp2_session_callbacks_set_on_frame_recv_callback(cb, ffi.CFunc.Of(MuxFrame).Addr() as USize)
+		let rc = if x.server { nghttp2_session_server_new(&h, cb, handle.raw) } else { nghttp2_session_client_new(&h, cb, handle.raw) }
+		if rc != 0 { return }
+		defer {
+			nghttp2_session_del(h)
+		}
+		var setting = if x.server { Setting{ id: 3; value: 100 } } else { Setting{ id: 2; value: 0 } }
+		if nghttp2_submit_settings(h, 0, &setting, 1) != 0 { return }
+	}
+	if secure != .None && !Process(x, h, .Packet(""), secure) { return }
+	let link = x.link
+	_ = spawn {
+		for !link.Closed() {
+			let input = tcp.Recv(16384).Ok() ?? ""
+			if input == "" {
+				link.Stop()
+				break
+			}
+			if !Wake(link, .Packet(input)) { break }
+		}
+	}
+	for DrainOutput(h, tcp, secure) {
+		if x.draining && x.flows.Len() == 0 { break }
+		if let .Some(conn) = secure {
+			if conn.ReceivedClose() { break }
+		}
+		if unsafe nghttp2_session_want_read(h) == 0 { break }
+		let next = <-link.ops ?? Op.Stop
+		if !Process(x, h, next, secure) { break }
+	}
+}
+
+fun Launch(server: Bool, tcp: net.TcpStream, secure: ?tls.Stream, dispatch: (Wire) -> Unit) -> Session {
+	let link = Session{ ops: Channel[Op].New(32); done: Channel[I64].New(1) }
+	let owner = box Owner{
+		server: server
+		dispatch: dispatch
+		link: link
+		flows: [:]
+		last: 0
+		draining: false
+	}
+	_ = spawn { RunSession(owner, tcp, secure) }
+	link
+}
+
+internal fun Dial(host: String, port: I64, ca: String, plain: Bool, deadline: I64) -> Session ! String {
+	let ignore = (w: Wire) => { w.Cancel() }
+	if plain {
+		let ip = try net.ResolveHost(host)
+		let socket = try net.TcpStream.Connect(ip, port)
+		return .Ok(Launch(false, socket, .None, ignore))
+	}
+	let secure = try tls.ConnectUntil(host, port, ca, ["h2"], deadline)
+	if secure.NegotiatedProtocol() != "h2" {
+		secure.Close()
+		return .Err("http2: h2 required")
+	}
+	.Ok(Launch(false, secure.Transport(), .Some(secure), ignore))
+}
+
+internal fun Accept(tcp: net.TcpStream, cert: String, key: String, plain: Bool, dispatch: (Wire) -> Unit) -> Session ! String {
+	if plain { return .Ok(Launch(true, tcp, .None, dispatch)) }
+	let secure = try tls.Accept(tcp, cert, key, ["h2"])
+	if secure.NegotiatedProtocol() != "h2" {
+		secure.Close()
+		return .Err("http2: h2 required")
+	}
+	.Ok(Launch(true, secure.Transport(), .Some(secure), dispatch))
+}

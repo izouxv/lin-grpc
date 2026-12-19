@@ -1,0 +1,163 @@
+//! Per-message gzip. A fresh LZ77 history and a fixed codebook for each message.
+import std.hash
+
+fun Lengths() -> List[I64] {
+	[3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+}
+
+fun Distances() -> List[I64] {
+	[1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+}
+
+fun LengthBits(i: I64) -> I64 {
+	if i < 8 || i == 28 {
+		0
+	} else {
+		i / 4 - 1
+	}
+}
+
+fun DistanceBits(i: I64) -> I64 {
+	if i < 4 {
+		0
+	} else {
+		i / 2 - 1
+	}
+}
+
+fun Zeros(n: I64) -> List[I64] {
+	let a: List[I64] = []
+	for a.Len() < n {
+		a.Push(0)
+	}
+	a
+}
+
+struct BitsOut {
+	buf: StringBuilder
+	bits: I64
+	count: I64
+}
+
+def BitsOut {
+	fun Put(var self, value: I64, width: I64) {
+		self.bits = self.bits | value << self.count
+		self.count += width
+		for self.count >= 8 {
+			self.buf.AppendByte((self.bits & 255) as U8)
+			self.bits = self.bits >> 8
+			self.count -= 8
+		}
+	}
+
+	// Only Huffman codes are emitted most significant bit first.
+
+	fun Code(var self, number: I64, width: I64) {
+		var reversed = 0
+		var i = 0
+		for i < width {
+			reversed = reversed << 1 | number >> i & 1
+			i += 1
+		}
+		self.Put(reversed, width)
+	}
+
+	fun Symbol(var self, n: I64) {
+		if n < 144 {
+			self.Code(n + 48, 8)
+		} else if n < 256 {
+			self.Code(n + 256, 9)
+		} else if n < 280 {
+			self.Code(n - 256, 7)
+		} else {
+			self.Code(n - 88, 8)
+		}
+	}
+}
+
+fun IndexFor(table: List[I64], value: I64) -> I64 {
+	var i = 0
+	for i + 1 < table.Len() && table[i + 1] <= value {
+		i += 1
+	}
+	i
+}
+
+fun Deflate(data: String) -> String {
+	let lens = Lengths()
+	let dists = Distances()
+	var w = BitsOut{ buf: StringBuilder.New(); bits: 0; count: 0 }
+	w.Put(3, 3)
+	var size = 16
+	for size < data.Len() && size < 32768 {
+		size *= 2
+	}
+	let recent = Zeros(size)
+	var i = 0
+	for i < data.Len() {
+		var n = 0
+		var dist = 0
+		if i + 2 < data.Len() {
+			let key = (data.ByteAt(i) as I64 * 251 + data.ByteAt(i + 1) as I64) * 251 + data.ByteAt(i + 2) as I64 & size - 1
+			let prev = recent[key] - 1
+			recent[key] = i + 1
+			dist = i - prev
+			if prev >= 0 && dist <= 32768 {
+				for n < 258 && i + n < data.Len() && data.ByteAt(prev + n) == data.ByteAt(i + n) {
+					n += 1
+				}
+			}
+		}
+		if n < 3 {
+			w.Symbol(data.ByteAt(i) as I64)
+			i += 1
+		} else {
+			let l = IndexFor(lens, n)
+			let d = IndexFor(dists, dist)
+			w.Symbol(257 + l)
+			w.Put(n - lens[l], LengthBits(l))
+			w.Code(d, 5)
+			w.Put(dist - dists[d], DistanceBits(d))
+			i += n
+		}
+	}
+	w.Symbol(256)
+	if w.count > 0 {
+		w.Put(0, 8 - w.count)
+	}
+	w.buf.Build()
+}
+
+fun Little(buf: StringBuilder, n: I64, width: I64) {
+	var i = 0
+	for i < width {
+		buf.AppendByte((n >> 8 * i & 255) as U8)
+		i += 1
+	}
+}
+
+/// Encode one independent gzip member.
+pub fun Compress(data: String) -> String {
+	let buf = StringBuilder.New()
+	Little(buf, 0x088b1f, 4)
+	Little(buf, 0, 4)
+	Little(buf, 0xff00, 2)
+	let payload = Deflate(data)
+	if payload.Len() > data.Len() + 5 * ((data.Len() + 65534) / 65535) && data.Len() > 0 {
+		var pos = 0
+		for pos < data.Len() {
+			let left = data.Len() - pos
+			let count = if left > 65535 { 65535 } else { left }
+			buf.AppendByte(if count == left { 1 as U8 } else { 0 as U8 })
+			Little(buf, count, 2)
+			Little(buf, 65535 - count, 2)
+			buf.Append(data.Slice(pos, pos + count))
+			pos += count
+		}
+	} else {
+		buf.Append(payload)
+	}
+	Little(buf, hash.Crc32(data) as I64, 4)
+	Little(buf, data.Len(), 4)
+	buf.Build()
+}

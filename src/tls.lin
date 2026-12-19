@@ -1,6 +1,7 @@
 //! TLS 1.2 and 1.3 over std.net, using OpenSSL 3 memory BIOs.
 import std.ffi
 import std.net
+import std.time
 
 // Copies of a Stream must share ownership of the SSL object and socket.
 struct State {
@@ -252,13 +253,30 @@ fun Start(tcp: net.TcpStream, host: String, ip: Bool, file: String, key: String,
 
 /// Connect with mandatory chain and identity verification. An empty caFile selects OpenSSL defaults.
 pub fun Connect(host: String, port: I64, caFile: String, alpn: List[String]) -> Stream ! String {
+	ConnectUntil(host, port, caFile, alpn, 0)
+}
+
+internal fun ConnectUntil(host: String, port: I64, caFile: String, alpn: List[String], deadline: I64) -> Stream ! String {
 	if host == "" || HasNul(host) || HasNul(caFile) || port <= 0 || port > 65535 {
 		return .Err("tls: invalid host, port or CA path")
 	}
 	let wire = try EncodeAlpn(alpn)
 	let addr = try net.ResolveHost(host)
-	let tcp = try net.TcpStream.Connect(addr, port)
-	Start(tcp, host, addr == host, caFile, "", wire)
+	var tcp = try net.TcpStream.Connect(addr, port)
+	if deadline == 0 { return Start(tcp, host, addr == host, caFile, "", wire) }
+	let left = deadline - time.NowNanos()
+	if left <= 0 {
+		tcp.Close()
+		return .Err("tls: deadline exceeded")
+	}
+	let millis = (left - 1) / 1000000 + 1
+	tcp.SetReadTimeoutMs(millis)
+	tcp.SetWriteTimeoutMs(millis)
+	let conn = try Start(tcp, host, addr == host, caFile, "", wire)
+	// The RPC deadline must not become the shared connection's idle timeout.
+	conn.state.tcp.SetReadTimeoutMs(0)
+	conn.state.tcp.SetWriteTimeoutMs(0)
+	.Ok(conn)
 }
 
 /// Takes ownership of tcp, including on failure. Uses a PEM chain and unencrypted PEM key.
@@ -346,5 +364,46 @@ def Stream {
 		}
 		_ = Flush(s)
 		Release(s)
+	}
+
+	// HTTP/2 owns the SSL object on one coroutine. A second coroutine may only
+	// receive ciphertext, so a blocked socket read never holds up a TLS write.
+
+	internal fun Transport(self) -> net.TcpStream {
+		self.state.tcp
+	}
+
+	internal fun DecodeRecords(self, packet: String) -> String ! String {
+		let s = self.state
+		if s.ssl == 0 || s.eof { return .Err("tls: closed") }
+		if packet.Len() > 0 {
+			let n = fixed (packet) { unsafe BIO_write(s.rx, packet.AsPtr(), packet.Len() as I32) }
+			if n as I64 != packet.Len() { return .Err(Failure("fill BIO")) }
+		}
+		var buf = Array[U8, 4096].Zero()
+		let output = StringBuilder.New()
+		for {
+			unsafe {
+				ERR_clear_error()
+			}
+			let n = unsafe SSL_read(s.ssl, buf.AsPtr(), 4096)
+			if n > 0 {
+				output.Append(unsafe ffi.StringFromBytes(buf.AsPtr(), n as I64))
+				continue
+			}
+			let err = unsafe SSL_get_error(s.ssl, n)
+			if err == 6 {
+				s.eof = true
+				break
+			}
+			if err != 2 { return .Err(Failure("record read")) }
+			break
+		}
+		try Flush(s)
+		.Ok(output.Build())
+	}
+
+	internal fun ReceivedClose(self) -> Bool {
+		self.state.eof
 	}
 }

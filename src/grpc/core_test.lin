@@ -1,0 +1,39 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import std.time
+import tls.grpc.gzip
+
+@Test
+fun TestMessageBoundaries(t: ^testing.Test) {
+	let data = gzip.Compress("hello")
+	let frame = Envelope(data, true)
+	t.Equal(frame.ByteAt(0), 1 as U8)
+	t.Equal(Size(frame), data.Len())
+	t.Equal(Size(Frame("")), 0)
+	t.Assert(gzip.Decompress(data, 4).Ok() == .None)
+	t.Equal(gzip.Decompress(data, 5).Ok() ?? "", "hello")
+	t.Assert(gzip.Decompress(data.Slice(0, data.Len() - 1), 5).Ok() == .None)
+}
+
+@Test
+fun TestCallOptions(t: ^testing.Test) {
+	var ctx = Context.New()
+	t.Assert(!ctx.compress && !ctx.idempotent && ctx.attempts == 1 && ctx.limit == 4194304)
+	t.Assert(!ClientConn.New("localhost", 443, "").plain)
+	t.Assert(!Server.New("", "").plain)
+	t.Assert(ApplyTimeout(var ctx, "1S"))
+	t.Assert(ctx.deadline > time.NowNanos())
+	t.Assert(!ApplyTimeout(var ctx, "123456789n"))
+	t.Equal(TimeoutHeader(100000001), "100001u")
+	ctx.Cancel()
+	t.Equal(ctx.Status().code, 1)
+	let fields: Metadata = []
+	t.Assert(AddMetadata(fields, [.("grpc-encoding", "identity")]).Ok() == .None)
+	t.Assert(AddMetadata(fields, [.("id", "bad\r\nvalue")]).Ok() == .None)
+	t.Assert(AddMetadata(fields, [.("id", "1"), .("id", "2"), .("trace-bin", "你好")]).Ok() != .None)
+	let md: Metadata = []
+	t.Assert(ReadMetadata(fields, md).Ok() != .None)
+	t.Equal(md.Len(), 3)
+	t.Equal(md[2].1, "你好")
+}

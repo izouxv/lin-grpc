@@ -1,0 +1,262 @@
+//! Bounded gzip decoder for binary RPC messages.
+import std.hash
+
+struct Input {
+	data: String
+	bit: I64
+}
+
+struct Tree {
+	counts: List[I64]
+	symbols: List[I64]
+	depth: I64
+}
+
+struct Codes {
+	literals: Tree
+	distances: Tree
+}
+
+// Store the canonical codes in increasing width, then symbol order.
+fun TreeOf(widths: List[I64], start: I64, end: I64, alphabet: Bool) -> Tree ! String {
+	let counts = Zeros(16)
+	var i = start
+	var depth = 0
+	for i < end {
+		let width = widths[i]
+		if width != 0 {
+			counts[width] = counts[width] + 1
+			if width > depth {
+				depth = width
+			}
+		}
+		i += 1
+	}
+	let offsets = Zeros(16)
+	var free = 1
+	var n = 1
+	for n <= depth {
+		free = free * 2 - counts[n]
+		if free < 0 { return .Err("gzip: oversubscribed codes") }
+		offsets[n] = offsets[n - 1] + counts[n - 1]
+		n += 1
+	}
+	if free != 0 && (alphabet || depth > 1) {
+		return .Err("gzip: incomplete codes")
+	}
+	let symbols = Zeros(end - start)
+	i = start
+	for i < end {
+		let w = widths[i]
+		if w != 0 {
+			symbols[offsets[w]] = i - start
+			offsets[w] = offsets[w] + 1
+		}
+		i += 1
+	}
+	.Ok(Tree{ counts: counts; symbols: symbols; depth: depth })
+}
+
+fun Fixed() -> Codes ! String {
+	let widths: List[I64] = []
+	for widths.Len() < 144 {
+		widths.Push(8)
+	}
+	for widths.Len() < 256 {
+		widths.Push(9)
+	}
+	for widths.Len() < 280 {
+		widths.Push(7)
+	}
+	for widths.Len() < 288 {
+		widths.Push(8)
+	}
+	for widths.Len() < 320 {
+		widths.Push(5)
+	}
+	let lit = try TreeOf(widths, 0, 288, false)
+	let dist = try TreeOf(widths, 288, 320, false)
+	.Ok(Codes{ literals: lit; distances: dist })
+}
+
+def Input {
+	fun Take(var self, width: I64) -> I64 ! String {
+		if width > self.data.Len() * 8 - self.bit {
+			return .Err("gzip: truncated input")
+		}
+		var n = 0
+		var shift = 0
+		for shift < width {
+			let offset = self.bit & 7
+			let chunk = self.data.ByteAt(self.bit >> 3) as I64 >> offset
+			n = n | chunk << shift
+			shift += 8 - offset
+			self.bit += 8 - offset
+		}
+		self.bit -= shift - width
+		.Ok(n & (1 << width) - 1)
+	}
+
+	fun Next(var self, tree: Tree) -> I64 ! String {
+		var code = 0
+		var index = 0
+		var width = 1
+		for width <= tree.depth {
+			if self.bit >= self.data.Len() * 8 { return .Err("gzip: truncated code") }
+			let b = self.data.ByteAt(self.bit >> 3) as I64
+			code = 2 * code + (b >> (self.bit & 7) & 1)
+			self.bit += 1
+			let count = tree.counts[width]
+			if code < count { return .Ok(tree.symbols[index + code]) }
+			code -= count
+			index += count
+			width += 1
+		}
+		.Err("gzip: invalid code")
+	}
+
+	fun Dynamic(var self) -> Codes ! String {
+		let nl = 257 + try self.Take(5)
+		let nd = 1 + try self.Take(5)
+		let nc = 4 + try self.Take(4)
+		if nl > 286 { return .Err("gzip: invalid code counts") }
+		let order: List[I64] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+		let alphabet = Zeros(19)
+		var i = 0
+		for i < nc {
+			alphabet[order[i]] = try self.Take(3)
+			i += 1
+		}
+		let tree = try TreeOf(alphabet, 0, 19, true)
+		let widths: List[I64] = []
+		for widths.Len() < nl + nd {
+			let sym = try self.Next(tree)
+			var value = 0
+			var count = 1
+			if sym < 16 {
+				value = sym
+			} else if sym == 16 {
+				if widths.Len() == 0 { return .Err("gzip: missing previous width") }
+				value = widths[widths.Len() - 1]
+				count = 3 + try self.Take(2)
+			} else if sym == 17 {
+				count = 3 + try self.Take(3)
+			} else {
+				count = 11 + try self.Take(7)
+			}
+			if count > nl + nd - widths.Len() {
+				return .Err("gzip: excessive width repeat")
+			}
+			for count > 0 {
+				widths.Push(value)
+				count -= 1
+			}
+		}
+		if widths[256] == 0 { return .Err("gzip: missing end code") }
+		let lit = try TreeOf(widths, 0, nl, false)
+		let dist = try TreeOf(widths, nl, nl + nd, false)
+		.Ok(Codes{ literals: lit; distances: dist })
+	}
+
+	fun Header(var self) -> Unit ! String {
+		let start = self.bit >> 3
+		if try self.Take(24) != 0x088b1f { return .Err("gzip: invalid header") }
+		let flags = try self.Take(8)
+		if flags >= 32 { return .Err("gzip: reserved flags") }
+		_ = try self.Take(32)
+		_ = try self.Take(16)
+		if flags & 4 != 0 {
+			let n = try self.Take(16)
+			if n > self.data.Len() - (self.bit >> 3) {
+				return .Err("gzip: truncated extra data")
+			}
+			self.bit += n * 8
+		}
+		var mask = 8
+		for mask <= 16 {
+			if flags & mask != 0 {
+				for try self.Take(8) != 0 {
+				}
+			}
+			mask *= 2
+		}
+		if flags & 2 != 0 {
+			let crc = hash.Crc32(self.data.Slice(start, self.bit >> 3)) as I64
+			if try self.Take(16) != crc & 65535 { return .Err("gzip: bad header checksum") }
+		}
+		.Ok(.())
+	}
+
+	fun Member(var self, limit: I64) -> String ! String {
+		try self.Header()
+		let out: List[U8] = []
+		let lengths = Lengths()
+		let distances = Distances()
+		var last = false
+		for !last {
+			last = try self.Take(1) == 1
+			let kind = try self.Take(2)
+			if kind == 3 { return .Err("gzip: reserved block") }
+			if kind == 0 {
+				self.bit = self.bit + 7 & -8
+				var count = try self.Take(16)
+				if try self.Take(16) != 65535 - count {
+					return .Err("gzip: invalid stored length")
+				}
+				if count > limit - out.Len() { return .Err("gzip: message too large") }
+				for count > 0 {
+					out.Push(try self.Take(8) as U8)
+					count -= 1
+				}
+				continue
+			}
+			let codes = if kind == 1 { try Fixed() } else { try self.Dynamic() }
+			for {
+				let symbol = try self.Next(codes.literals)
+				if symbol == 256 { break }
+				if symbol < 256 {
+					if out.Len() >= limit { return .Err("gzip: message too large") }
+					out.Push(symbol as U8)
+					continue
+				}
+				if symbol > 285 { return .Err("gzip: reserved length") }
+				let k = symbol - 257
+				var n = lengths[k] + try self.Take(LengthBits(k))
+				if n > limit - out.Len() { return .Err("gzip: message too large") }
+				let d = try self.Next(codes.distances)
+				if d >= 30 { return .Err("gzip: reserved distance") }
+				let back = distances[d] + try self.Take(DistanceBits(d))
+				if back > out.Len() { return .Err("gzip: invalid distance") }
+				for n > 0 {
+					out.Push(out[out.Len() - back])
+					n -= 1
+				}
+			}
+		}
+		self.bit = self.bit + 7 & -8
+		let crc = try self.Take(32)
+		let size = try self.Take(32)
+		if size != out.Len() & 0xffffffff { return .Err("gzip: size mismatch") }
+		let buf = StringBuilder.New()
+		for b in out {
+			buf.AppendByte(b)
+		}
+		let result = buf.Build()
+		if crc != hash.Crc32(result) as I64 { return .Err("gzip: checksum mismatch") }
+		.Ok(result)
+	}
+}
+
+/// Decode a complete gzip message. The required byte limit covers all members.
+pub fun Decompress(data: String, limit: I64) -> String ! String {
+	if limit < 0 { return .Err("gzip: negative limit") }
+	var input = Input{ data: data; bit: 0 }
+	let first = try input.Member(limit)
+	if input.bit == data.Len() * 8 { return .Ok(first) }
+	let buf = StringBuilder.New()
+	buf.Append(first)
+	for input.bit < data.Len() * 8 {
+		buf.Append(try input.Member(limit - buf.Len()))
+	}
+	.Ok(buf.Build())
+}

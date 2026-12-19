@@ -3,8 +3,12 @@ import tls.http2
 import std.http
 
 fun Frame(message: String) -> String {
+	Envelope(message, false)
+}
+
+fun Envelope(message: String, compressed: Bool) -> String {
 	let buf = StringBuilder.New()
-	buf.AppendByte(0)
+	buf.AppendByte(if compressed { 1 as U8 } else { 0 as U8 })
 	var shift = 24
 	for shift >= 0 {
 		buf.AppendByte((message.Len() >> shift & 255) as U8)
@@ -29,12 +33,7 @@ fun Unframe(resp: http.Response) -> String ! String {
 	if data.Len() < 5 || data.ByteAt(0) != 0 {
 		return .Err("grpc: missing or compressed message")
 	}
-	var n = 0
-	var i = 1
-	for i <= 4 {
-		n = n * 256 + data.ByteAt(i) as I64
-		i += 1
-	}
+	let n = Size(data)
 	if n != data.Len() - 5 {
 		return .Err("grpc: expected exactly one complete message")
 	}
@@ -46,4 +45,14 @@ pub fun Unary(host: String, port: I64, caFile: String, path: String, message: St
 	if message.Len() > 16777211 { return .Err("grpc: message too large") }
 	let result = try http2.Request(host, port, caFile, "POST", path, "application/grpc", Frame(message))
 	Unframe(result)
+}
+
+fun Size(data: String) -> I64 {
+	var n = 0
+	var i = 1
+	for i <= 4 {
+		n = n * 256 + data.ByteAt(i) as I64
+		i += 1
+	}
+	n
 }

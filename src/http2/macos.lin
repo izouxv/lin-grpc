@@ -35,3 +35,24 @@ fun nghttp2_session_mem_recv(session: USize, data: *U8, size: USize) -> ISize
 
 @Extern("nghttp2_session_want_read", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
 fun nghttp2_session_want_read(session: USize) -> I32
+
+@Extern("nghttp2_session_server_new", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
+fun nghttp2_session_server_new(out: *USize, cb: USize, user: U64) -> I32
+
+@Extern("nghttp2_session_callbacks_set_on_frame_recv_callback", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
+fun nghttp2_session_callbacks_set_on_frame_recv_callback(cb: USize, fn: USize)
+
+@Extern("nghttp2_session_resume_data", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
+fun nghttp2_session_resume_data(session: USize, id: I32) -> I32
+
+@Extern("nghttp2_submit_response", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
+fun nghttp2_submit_response(session: USize, id: I32, headers: *Header, count: USize, provider: USize) -> I32
+
+@Extern("nghttp2_submit_trailer", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
+fun nghttp2_submit_trailer(session: USize, id: I32, headers: *Header, count: USize) -> I32
+
+@Extern("nghttp2_submit_rst_stream", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
+fun nghttp2_submit_rst_stream(session: USize, flags: U8, id: I32, code: U32) -> I32
+
+@Extern("nghttp2_submit_goaway", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
+fun nghttp2_submit_goaway(session: USize, flags: U8, last: I32, code: U32, debug: USize, n: USize) -> I32

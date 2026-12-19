@@ -1,0 +1,194 @@
+//! Optional standard health and reflection endpoints.
+import std.strings
+import std.encoding
+import std.time
+
+fun WriteNumber(buf: StringBuilder, n: I64) {
+	var v = n
+	for v >= 128 {
+		buf.AppendByte((v & 127 | 128) as U8)
+		v = v >> 7
+	}
+	buf.AppendByte(v as U8)
+}
+
+fun BytesField(id: I64, data: String) -> String {
+	let out = StringBuilder.New()
+	WriteNumber(out, id * 8 + 2)
+	WriteNumber(out, data.Len())
+	out.Append(data)
+	out.Build()
+}
+
+struct Request {
+	data: String
+	pos: I64
+}
+
+def Request {
+	fun Number(var self) -> I64 ! Status {
+		var value = 0
+		var shift = 0
+		for shift < 35 && self.pos < self.data.Len() {
+			let b = self.data.ByteAt(self.pos) as I64
+			self.pos += 1
+			value = value | (b & 127) << shift
+			if b < 128 { return .Ok(value) }
+			shift += 7
+		}
+		.Err(Error(3, "bad varint"))
+	}
+
+	fun Fields(var self) -> Map[I64, String] ! Status {
+		let result: Map[I64, String] = [:]
+		for self.pos < self.data.Len() {
+			let tag = try self.Number()
+			if tag < 8 || tag & 7 != 2 { return .Err(Error(3, "bad request field")) }
+			let n = try self.Number()
+			if n > self.data.Len() - self.pos { return .Err(Error(3, "truncated request")) }
+			result.Set(tag >> 3, self.data.Slice(self.pos, self.pos + n))
+			self.pos += n
+		}
+		.Ok(result)
+	}
+}
+
+fun HealthValue(code: I64) -> String {
+	let buf = StringBuilder.New()
+	buf.AppendByte(8)
+	buf.AppendByte(code as U8)
+	buf.Build()
+}
+
+def Server {
+	pub fun SetServing(self, name: String, serving: Bool) {
+		self.health.With((values) => { (*values).Set(name, if serving { 1 } else { 2 }) })
+	}
+
+	pub fun EnableHealth(self) {
+		self.SetServing("", true)
+		for path, _ in self.methods {
+			let parts = path.Split("/")
+			if parts.Len() == 3 {
+				self.SetServing(parts[1], true)
+			}
+		}
+		for method in ["Check", "Watch", "List"] {
+			self.Register("/grpc.health.v1.Health/" + method, (s: Stream) => self.HealthCall(s))
+		}
+	}
+
+	fun HealthCall(self, s: Stream) -> Status {
+		let data = match s.One() {
+			.Ok(v) => v
+			.Err(e) => {
+				return e
+			}
+		}
+		if s.path.EndsWith("/List") {
+			let out = StringBuilder.New()
+			self.health.With((values) => {
+				for name, code in *values {
+					out.Append(BytesField(1, BytesField(1, name) + BytesField(2, HealthValue(code))))
+				}
+			})
+			if let .Err(e) = s.Send(out.Build()) {
+				return e
+			}
+			return OK()
+		}
+		var req = Request{ data: data; pos: 0 }
+		let fields = match req.Fields() {
+			.Ok(v) => v
+			.Err(e) => {
+				return e
+			}
+		}
+		let name = fields.GetOr(1, "")
+		let watch = s.path.EndsWith("/Watch")
+		var last = -1
+		let state = box 0
+		for !s.Done() {
+			self.health.With((values) => {
+				*state = (*values).GetOr(name, 3)
+			})
+			if !watch && *state == 3 { return Error(5, "unknown service") }
+			if last != *state {
+				last = *state
+				if let .Err(e) = s.Send(HealthValue(last)) {
+					return e
+				}
+			}
+			if !watch || self.stopped.Get() { break }
+			time.SleepMillis(25)
+		}
+		OK()
+	}
+	/// Called by generated registration functions before Serve.
+
+	pub fun Describe(self, file: String, encoded: String, symbols: List[String]) {
+		if self.files.Has(file) { return }
+		if let .Ok(data) = encoding.Base64Decode(encoded) {
+			self.files.Set(file, data)
+			for name in symbols {
+				self.symbols.Set(name, file)
+			}
+		}
+	}
+
+	pub fun EnableReflection(self) {
+		for version in ["v1", "v1alpha"] {
+			self.Register("/grpc.reflection." + version + ".ServerReflection/ServerReflectionInfo", (s: Stream) => self.Reflect(s))
+		}
+	}
+
+	fun Lookup(self, fields: Map[I64, String]) -> String {
+		if fields.Has(7) {
+			let names: Map[String, Bool] = [:]
+			let list = StringBuilder.New()
+			for path, _ in self.methods {
+				let parts = path.Split("/")
+				if parts.Len() == 3 && !names.Has(parts[1]) {
+					names.Set(parts[1], true)
+					list.Append(BytesField(1, BytesField(1, parts[1])))
+				}
+			}
+			return BytesField(6, list.Build())
+		}
+		if fields.Has(6) && self.symbols.Has(fields.GetOr(6, "")) {
+			return BytesField(5, BytesField(1, fields.GetOr(6, "")))
+		}
+		let file = fields.GetOr(3, self.symbols.GetOr(fields.GetOr(4, ""), ""))
+		if let .Some(raw) = self.files.Get(file) {
+			return BytesField(4, BytesField(1, raw))
+		}
+		BytesField(7, HealthValue(5) + BytesField(2, "not found"))
+	}
+
+	fun Reflect(self, s: Stream) -> Status {
+		for {
+			let next = match s.Recv() {
+				.Ok(v) => v
+				.Err(e) => {
+					return e
+				}
+			}
+			if let .Some(data) = next {
+				var req = Request{ data: data; pos: 0 }
+				let fields = match req.Fields() {
+					.Ok(v) => v
+					.Err(e) => {
+						return e
+					}
+				}
+				let response = BytesField(1, fields.GetOr(1, "")) + BytesField(2, data) + self.Lookup(fields)
+				if let .Err(e) = s.Send(response) {
+					return e
+				}
+			} else {
+				break
+			}
+		}
+		OK()
+	}
+}
