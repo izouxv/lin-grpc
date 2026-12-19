@@ -1,0 +1,49 @@
+//! Unary gRPC over a verified HTTP/2 connection.
+import tls.http2
+import std.http
+
+fun Frame(message: String) -> String {
+	let buf = StringBuilder.New()
+	buf.AppendByte(0)
+	var shift = 24
+	for shift >= 0 {
+		buf.AppendByte((message.Len() >> shift & 255) as U8)
+		shift -= 8
+	}
+	buf.Append(message)
+	buf.Build()
+}
+
+fun Unframe(resp: http.Response) -> String ! String {
+	if resp.status != 200 { return .Err("grpc: HTTP " + I64ToString(resp.status)) }
+	let typ = resp.headers.GetOr("content-type", "")
+	if typ != "application/grpc" && typ != "application/grpc+proto" {
+		return .Err("grpc: unexpected content type")
+	}
+	let status = resp.headers.GetOr("grpc-status", "")
+	if status == "" { return .Err("grpc: missing grpc-status") }
+	if status != "0" {
+		return .Err("grpc: status " + status + " " + resp.headers.GetOr("grpc-message", ""))
+	}
+	let data = resp.body
+	if data.Len() < 5 || data.ByteAt(0) != 0 {
+		return .Err("grpc: missing or compressed message")
+	}
+	var n = 0
+	var i = 1
+	for i <= 4 {
+		n = n * 256 + data.ByteAt(i) as I64
+		i += 1
+	}
+	if n != data.Len() - 5 {
+		return .Err("grpc: expected exactly one complete message")
+	}
+	.Ok(data.Slice(5, data.Len()))
+}
+
+/// Call /package.Service/Method with an encoded protobuf message.
+pub fun Unary(host: String, port: I64, caFile: String, path: String, message: String) -> String ! String {
+	if message.Len() > 16777211 { return .Err("grpc: message too large") }
+	let result = try http2.Request(host, port, caFile, "POST", path, "application/grpc", Frame(message))
+	Unframe(result)
+}

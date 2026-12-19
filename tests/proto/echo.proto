@@ -1,0 +1,17 @@
+syntax = "proto3";
+package demo;
+message Ping {
+  string text = 1;
+  bytes data = 2;
+  int32 seq = 3;
+  bool active = 4;
+}
+message Pong {
+  string text = 1;
+  bytes data = 2;
+  int32 seq = 3;
+  bool active = 4;
+}
+service Echo {
+  rpc Say(Ping) returns (Pong);
+}

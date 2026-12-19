@@ -1,0 +1,32 @@
+import tls.testpb
+import std.os
+import std.strings
+
+pub fun Main() -> I64 {
+	let port = I64.Parse(os.Env("PORT")) ?? 0
+	let text = os.Env("TEXT")
+	let buf = StringBuilder.New()
+	buf.AppendByte(0)
+	buf.AppendByte(255)
+	buf.Append("z".Repeat(70000))
+	let payload = buf.Build()
+	let req = testpb.Ping{
+		text: text
+		data: payload
+		seq: -17
+		active: true
+	}
+	match testpb.Echo_Say("127.0.0.1", port, os.Env("CA"), req) {
+		.Ok(reply) => {
+			if reply.text != "echo " + text || reply.data != payload || reply.seq != -16 || reply.active {
+				return 2
+			}
+			Println("PASS unary")
+			0
+		}
+		.Err(e) => {
+			Println(e)
+			1
+		}
+	}
+}

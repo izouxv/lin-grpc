@@ -1,0 +1,18 @@
+import tls.http2
+import std.os
+import std.strings
+
+pub fun Main() -> I64 {
+	let port = I64.Parse(os.Env("PORT")) ?? 0
+	match http2.Request("127.0.0.1", port, os.Env("CA"), "GET", "/health", "", "") {
+		.Ok(resp) => {
+			Println(resp.status)
+			Println(resp.body)
+			0
+		}
+		.Err(e) => {
+			Println(e)
+			1
+		}
+	}
+}

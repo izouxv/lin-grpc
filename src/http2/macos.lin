@@ -1,0 +1,37 @@
+@file:When(BuildTarget.OS == .MacOS)
+
+@Extern("nghttp2_session_callbacks_new", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
+fun nghttp2_session_callbacks_new(out: *USize) -> I32
+
+@Extern("nghttp2_session_callbacks_del", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
+fun nghttp2_session_callbacks_del(cb: USize)
+
+@Extern("nghttp2_session_callbacks_set_on_header_callback", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
+fun nghttp2_session_callbacks_set_on_header_callback(cb: USize, fn: USize)
+
+@Extern("nghttp2_session_callbacks_set_on_data_chunk_recv_callback", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
+fun nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cb: USize, fn: USize)
+
+@Extern("nghttp2_session_callbacks_set_on_stream_close_callback", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
+fun nghttp2_session_callbacks_set_on_stream_close_callback(cb: USize, fn: USize)
+
+@Extern("nghttp2_session_client_new", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
+fun nghttp2_session_client_new(out: *USize, cb: USize, user: U64) -> I32
+
+@Extern("nghttp2_session_del", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
+fun nghttp2_session_del(session: USize)
+
+@Extern("nghttp2_submit_settings", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
+fun nghttp2_submit_settings(session: USize, flags: U8, settings: *Setting, n: USize) -> I32
+
+@Extern("nghttp2_submit_request", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
+fun nghttp2_submit_request(session: USize, priority: USize, headers: *Header, count: USize, provider: USize, user: USize) -> I32
+
+@Extern("nghttp2_session_mem_send", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
+fun nghttp2_session_mem_send(session: USize, data: *USize) -> ISize
+
+@Extern("nghttp2_session_mem_recv", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
+fun nghttp2_session_mem_recv(session: USize, data: *U8, size: USize) -> ISize
+
+@Extern("nghttp2_session_want_read", lib: "/opt/homebrew/opt/libnghttp2/lib/libnghttp2.14.dylib")
+fun nghttp2_session_want_read(session: USize) -> I32

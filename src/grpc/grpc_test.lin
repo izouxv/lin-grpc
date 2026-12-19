@@ -1,0 +1,23 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.http
+import std.testing
+
+@Test
+fun TestUnaryResponse(t: ^testing.Test) {
+	let wire = Frame("ok")
+	var resp = http.Response.Ok(wire)
+	resp.headers.Set("content-type", "application/grpc+proto")
+	t.Assert(Unframe(resp).Ok() == .None)
+	resp.headers.Set("grpc-status", "0")
+	t.Equal(Unframe(resp).Ok() ?? "", "ok")
+	resp.body = Frame("")
+	t.Equal(Unframe(resp).Ok() ?? "missing", "")
+	resp.body = wire + wire
+	t.Assert(Unframe(resp).Ok() == .None)
+	resp.body = wire.Slice(0, wire.Len() - 1)
+	t.Assert(Unframe(resp).Ok() == .None)
+	resp.body = wire
+	resp.headers.Set("grpc-status", "13")
+	t.Assert(Unframe(resp).Ok() == .None)
+}

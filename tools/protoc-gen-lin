@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""protoc plugin for flat proto3 messages and unary Lin gRPC clients."""
+import sys
+from pathlib import PurePosixPath
+
+from google.protobuf.compiler import plugin_pb2
+from google.protobuf.descriptor_pb2 import FieldDescriptorProto as F
+
+
+TYPES = {F.TYPE_STRING: "String", F.TYPE_BYTES: "String", F.TYPE_BOOL: "Bool",
+         F.TYPE_INT32: "I32", F.TYPE_INT64: "I64", F.TYPE_UINT32: "U32", F.TYPE_UINT64: "U64"}
+RESERVED = set("""asm box break const continue def defer else enum fixed for fun if import in
+internal let match panic pub recover return select self spawn struct trait try unsafe var true false""".split())
+
+# Private helpers are emitted alongside the messages, once per output directory.
+WIRE = """
+fun PbPut(buf: StringBuilder, value: U64) {
+    var n = value
+    for n >= 128 {
+        buf.AppendByte(((n & 127) | 128) as U8)
+        n = n >> 7
+    }
+    buf.AppendByte(n as U8)
+}
+
+struct PbReader {
+    data: String
+    pos: I64
+}
+
+def PbReader {
+    fun Varint(var self) -> U64 ! String {
+        var n: U64 = 0
+        var shift: U64 = 0
+        for self.pos < self.data.Len() {
+            let b = self.data.ByteAt(self.pos) as U64
+            self.pos += 1
+            if shift == 63 && b > 1 { return .Err("protobuf: varint overflow") }
+            n = n | ((b & 127) << shift)
+            if b < 128 { return .Ok(n) }
+            shift += 7
+        }
+        .Err("protobuf: truncated varint")
+    }
+
+    fun Take(var self, n: U64) -> String ! String {
+        if n > ((self.data.Len() - self.pos) as U64) { return .Err("protobuf: truncated bytes") }
+        let start = self.pos
+        self.pos += n as I64
+        .Ok(self.data.Slice(start, self.pos))
+    }
+}
+"""
+
+
+def message(desc):
+    if desc.nested_type or desc.enum_type or desc.oneof_decl or desc.extension:
+        raise ValueError(f"{desc.name}: nested types, oneof and explicit presence are unsupported")
+    fields, defaults, encode, decode = [], [], [], []
+    for f in desc.field:
+        if f.type not in TYPES or f.label != F.LABEL_OPTIONAL or f.proto3_optional:
+            raise ValueError(f"{desc.name}.{f.name}: expected a singular proto3 scalar")
+        name = f.name
+        if name in RESERVED or name in {"Encode", "Decode"}:
+            raise ValueError(f"{desc.name}.{name}: reserved Lin name")
+        typ = TYPES[f.type]
+        default = {"String": '""', "Bool": "false"}.get(typ, "0")
+        fields.append(f"    pub {name}: {typ}")
+        defaults.append(f"{name}: {default}")
+        tag = (f.number << 3) | (2 if typ == "String" else 0)
+        encode += [f"        if self.{name} != {default} {{", f"            PbPut(buf, {tag})"]
+        decode.append(f"            if tag == {tag} {{")
+        if typ == "String":
+            encode += [f"            PbPut(buf, self.{name}.Len() as U64)", f"            buf.Append(self.{name})"]
+            decode.append(f"                msg.{name} = bytes")
+            if f.type == F.TYPE_STRING:
+                decode.append(f'                if !bytes.IsValidUtf8() {{ return .Err("protobuf: invalid UTF-8") }}')
+        else:
+            val = "1" if typ == "Bool" else f"self.{name} as I64 as U64" if typ == "I32" else f"self.{name} as U64"
+            encode.append(f"            PbPut(buf, {val})")
+            decoded = "integer != 0" if typ == "Bool" else f"integer as {typ}"
+            decode.append(f"                msg.{name} = {decoded}")
+        encode.append("        }")
+        decode.append("            }")
+    name = desc.name
+    return "\n".join([f"pub struct {name} {{", *fields, "}", f"def {name} {{",
+        "    pub fun Encode(self) -> String {", "        let buf = StringBuilder.New()", *encode,
+        "        buf.Build()", "    }", f"    pub fun Decode(data: String) -> {name} ! String {{",
+        f"        var msg = {name}{{ " + "; ".join(defaults) + " }",
+        "        var r = PbReader{ data: data; pos: 0 }",
+        """        for r.pos < data.Len() {
+            let tag = try r.Varint()
+            if tag < 8 || tag > 4294967295 { return .Err("protobuf: invalid tag") }
+            let wire = tag & 7
+            var integer: U64 = 0
+            var bytes = ""
+            if wire == 0 {
+                integer = try r.Varint()
+            } else if wire == 2 {
+                let len = try r.Varint()
+                bytes = try r.Take(len)
+            } else if wire == 1 {
+                _ = try r.Take(8)
+            } else if wire == 5 {
+                _ = try r.Take(4)
+            } else {
+                return .Err("protobuf: unsupported wire type")
+            }""", *decode, "        }", "        .Ok(msg)", "    }", "}"])
+
+
+def generate(file):
+    if file.syntax != "proto3" or file.enum_type or file.extension or file.dependency:
+        raise ValueError("expected a self-contained proto3 file without enums or extensions")
+    parts = ["// Generated by protoc-gen-lin. Do not edit."]
+    if file.service:
+        parts.append("import tls.grpc")
+    if any(f.type == F.TYPE_STRING for m in file.message_type for f in m.field):
+        parts.append("import std.strings")
+    prefix = file.package + "." if file.package else ""
+    names = {}
+    for desc in file.message_type:
+        names["." + prefix + desc.name] = desc.name
+        parts.append(message(desc))
+    for service in file.service:
+        for method in service.method:
+            if method.client_streaming or method.server_streaming:
+                raise ValueError(f"{service.name}.{method.name}: only unary RPCs are supported")
+            req, res = names[method.input_type], names[method.output_type]
+            path = f"/{prefix}{service.name}/{method.name}"
+            parts.append(f"""pub fun {service.name}_{method.name}(host: String, port: I64, caFile: String, request: {req}) -> {res} ! String {{
+    let data = try grpc.Unary(host, port, caFile, "{path}", request.Encode())
+    {res}.Decode(data)
+}}""")
+    return "\n\n".join(parts) + "\n"
+
+
+def main():
+    request = plugin_pb2.CodeGeneratorRequest.FromString(sys.stdin.buffer.read())
+    response = plugin_pb2.CodeGeneratorResponse()
+    files = {f.name: f for f in request.proto_file}
+    emitted = set()
+    try:
+        if request.parameter:
+            raise ValueError("plugin options are unsupported")
+        for name in request.file_to_generate:
+            path = PurePosixPath(name)
+            content = generate(files[name])
+            if path.parent not in emitted:
+                content += WIRE
+                emitted.add(path.parent)
+            response.file.add(name=str(path.with_suffix(".pb.lin")), content=content)
+    except (ValueError, KeyError) as error:
+        response.ClearField("file")
+        response.error = f"protoc-gen-lin: {error}"
+    sys.stdout.buffer.write(response.SerializeToString())
+
+
+if __name__ == "__main__":
+    main()

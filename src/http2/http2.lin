@@ -1,0 +1,236 @@
+//! One HTTP/2 request per verified TLS connection. nghttp2 handles framing, HPACK and flow control.
+import tls
+import std.http
+import std.ffi
+import std.strings
+import core.mem
+
+// nghttp2_frame is a union whose first member is nghttp2_frame_hd.
+@ReprC
+struct FrameHeader {
+	length: USize
+	streamId: I32
+	kind: U8
+	flags: U8
+	reserved: U8
+}
+
+@ReprC
+struct Setting {
+	id: I32
+	value: U32
+}
+
+@ReprC
+struct Header {
+	name: *U8
+	value: *U8
+	nameLen: USize
+	valueLen: USize
+	flags: U8
+}
+
+@ReprC
+struct Provider {
+	source: USize
+	read: USize
+}
+
+struct Exchange {
+	request: String
+	offset: I64
+	headers: Map[String, String]
+	headerBytes: I64
+	body: StringBuilder
+	closed: Bool
+	code: U32
+}
+
+@Export("lin_h2_header")
+fun OnHeader(session: USize, frame: *FrameHeader, name: *U8, n: USize, value: *U8, m: USize, flags: U8, user: U64) -> I32 {
+	let x = match ffi.GcHandle.FromRaw(user).Get[Exchange]() {
+		.Some(v) => v
+		.None => {
+			return -902
+		}
+	}
+	x.headerBytes += n as I64 + m as I64 + 32
+	if x.headerBytes > 65536 { return -902 }
+	let k = unsafe ffi.StringFromBytes(name, n as I64)
+	let v = unsafe ffi.StringFromBytes(value, m as I64)
+	let hd = unsafe frame[0]
+	if hd.streamId != 1 { return -902 }
+	if k == "grpc-status" && hd.flags & 1 == 0 { return -902 }
+	if k == ":status" && v.StartsWith("1") { return 0 }
+	if (k == "grpc-status" || k == ":status") && x.headers.Has(k) { return -902 }
+	x.headers.Set(k, v)
+	0
+}
+
+@Export("lin_h2_data")
+fun OnData(session: USize, flags: U8, id: I32, data: *U8, n: USize, user: U64) -> I32 {
+	let x = match ffi.GcHandle.FromRaw(user).Get[Exchange]() {
+		.Some(v) => v
+		.None => {
+			return -902
+		}
+	}
+	if id != 1 || x.body.Len() + n as I64 > 16777216 { return -902 }
+	x.body.Append(unsafe ffi.StringFromBytes(data, n as I64))
+	0
+}
+
+@Export("lin_h2_closed")
+fun OnClose(session: USize, id: I32, code: U32, user: U64) -> I32 {
+	let x = match ffi.GcHandle.FromRaw(user).Get[Exchange]() {
+		.Some(v) => v
+		.None => {
+			return -902
+		}
+	}
+	if id == 1 {
+		x.code = code
+		x.closed = true
+	}
+	0
+}
+
+@Export("lin_h2_send_data")
+fun SendData(session: USize, id: I32, buf: *U8, n: USize, flags: *U32, source: USize, user: U64) -> ISize {
+	let x = match ffi.GcHandle.FromRaw(user).Get[Exchange]() {
+		.Some(v) => v
+		.None => {
+			return -902
+		}
+	}
+	let left = x.request.Len() - x.offset
+	let take = if left < n as I64 { left } else { n as I64 }
+	let part = x.request.Slice(x.offset, x.offset + take)
+	fixed (part) {
+		unsafe mem.Copy(buf, part.AsPtr(), take)
+	}
+	x.offset += take
+	if take == left {
+		unsafe {
+			flags[0] = 1
+		}
+	}
+	take as ISize
+}
+
+fun Submit(session: USize, authority: String, method: String, path: String, contentType: String, body: String) -> I32 {
+	let names = [":method", ":scheme", ":authority", ":path", "te", "content-type"]
+	let values = [method, "https", authority, path, "trailers", contentType]
+	let count = if contentType == "" { 5 } else { 6 }
+	unsafe {
+		var disablePush = Setting{ id: 2; value: 0 }
+		if nghttp2_submit_settings(session, 0, &disablePush, 1) != 0 { return -1 }
+		let headers = ffi.AllocBytes(SizeOf[Header]() * count) as *Header
+		defer {
+			ffi.Free(headers as *ffi.CVoid)
+		}
+		var i = 0
+		for i < count {
+			let k = ffi.ToCString(names[i])
+			let v = ffi.ToCString(values[i])
+			defer {
+				ffi.Free(k as *ffi.CVoid)
+				ffi.Free(v as *ffi.CVoid)
+			}
+			headers[i] = Header{
+				name: k
+				value: v
+				nameLen: names[i].Len() as USize
+				valueLen: values[i].Len() as USize
+				flags: 0
+			}
+			i += 1
+		}
+		var data = Provider{ source: 0; read: ffi.CFunc.Of(SendData).Addr() as USize }
+		let ptr = if body.Len() == 0 { 0 as USize } else { &data as USize }
+		return nghttp2_submit_request(session, 0, headers, count as USize, ptr, 0)
+	}
+}
+
+fun Drive(session: USize, conn: tls.Stream, x: ^Exchange) -> Unit ! String {
+	for !x.closed {
+		for {
+			var bytes: USize = 0
+			let n = unsafe nghttp2_session_mem_send(session, &bytes)
+			if n < 0 { return .Err("http2: send failed") }
+			if n == 0 { break }
+			_ = try conn.Write(unsafe ffi.StringFromBytes(bytes as *U8, n as I64))
+		}
+		if x.closed { break }
+		if unsafe nghttp2_session_want_read(session) == 0 {
+			return .Err("http2: session ended")
+		}
+		let packet = try conn.Read(16384)
+		if packet == "" { return .Err("http2: missing END_STREAM") }
+		let read = fixed (packet) { unsafe nghttp2_session_mem_recv(session, packet.AsPtr(), packet.Len() as USize) }
+		if read as I64 != packet.Len() {
+			return .Err("http2: invalid or oversized response")
+		}
+	}
+	if x.code != 0 {
+		return .Err("http2: stream reset " + I64ToString(x.code as I64))
+	}
+	.Ok(.())
+}
+
+/// Sends a single request with ALPN h2. Response trailers and headers share a last-value map.
+pub fun Request(host: String, port: I64, caFile: String, method: String, path: String, contentType: String, body: String) -> http.Response ! String {
+	if !path.StartsWith("/") || method != "GET" && method != "POST" {
+		return .Err("http2: expected GET or POST and absolute path")
+	}
+	let conn = try tls.Connect(host, port, caFile, ["h2"])
+	defer {
+		conn.Close()
+	}
+	if conn.NegotiatedProtocol() != "h2" {
+		return .Err("http2: h2 was not negotiated")
+	}
+	let x = box Exchange{
+		request: body
+		offset: 0
+		headers: [:]
+		headerBytes: 0
+		body: StringBuilder.New()
+		closed: false
+		code: 0
+	}
+	let handle = ffi.GcHandle.New(x)
+	defer {
+		_ = handle.Free()
+	}
+	var cb: USize = 0
+	var session: USize = 0
+	unsafe {
+		if nghttp2_session_callbacks_new(&cb) != 0 { return .Err("http2: callbacks") }
+		defer {
+			nghttp2_session_callbacks_del(cb)
+		}
+		nghttp2_session_callbacks_set_on_header_callback(cb, ffi.CFunc.Of(OnHeader).Addr() as USize)
+		nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cb, ffi.CFunc.Of(OnData).Addr() as USize)
+		nghttp2_session_callbacks_set_on_stream_close_callback(cb, ffi.CFunc.Of(OnClose).Addr() as USize)
+		if nghttp2_session_client_new(&session, cb, handle.raw) != 0 {
+			return .Err("http2: session")
+		}
+	}
+	defer {
+		unsafe nghttp2_session_del(session)
+	}
+	let authority = if port == 443 { host } else { host + ":" + I64ToString(port) }
+	if Submit(session, authority, method, path, contentType, body) != 1 {
+		return .Err("http2: request rejected")
+	}
+	try Drive(session, conn, x)
+	let code = I64.Parse(x.headers.GetOr(":status", "")) ?? 0
+	if code < 200 || code > 599 { return .Err("http2: invalid status") }
+	.Ok(http.Response{
+		status: code
+		statusText: ""
+		headers: x.headers
+		body: x.body.Build()
+	})
+}

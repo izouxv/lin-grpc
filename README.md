@@ -42,3 +42,35 @@ python3 tests/interop.py ./peer /path/to/test-cert.pem /path/to/test-key.pem
 ```
 
 On Windows use `peer.exe` and pass its path to Python. The loopback tests check both roles and versions, binary data spanning records, ALPN, SNI, trust errors, identity mismatch and shutdown.
+
+## HTTP/2 and unary gRPC
+
+Import `tls.http2` or `tls.grpc` when needed. These modules also require nghttp2. Install `libnghttp2` with Homebrew on Apple Silicon, `libnghttp2.so.14` on Linux or `libnghttp2-14.dll` on Windows x64.
+
+- `http2.Request(host, port, caFile, method, path, contentType, body)` returns `std.http.Response ! String`. It opens one verified h2 connection per GET or POST. Headers and trailers share a lowercase last-value map. Responses are buffered with limits of 64 KiB of header list size and 16 MiB of body.
+- `grpc.Unary(host, port, caFile, "/demo.Echo/Say", encodedMessage)` accepts and returns serialized protobuf bytes. It requires one uncompressed response and a successful gRPC status. Streaming RPCs, server bindings and connection pooling are outside this client implementation.
+
+### protoc-gen-lin
+
+The plugin consumes a standard CodeGeneratorRequest. It needs Python 3 and the Python `protobuf` package on the build host. With `protoc-gen-lin` on PATH, omit the explicit `--plugin` flag. Use a fresh output directory for each Lin module, passing its schemas together in one invocation.
+
+```sh
+mkdir -p src/testpb
+protoc -Itests/proto --plugin=protoc-gen-lin=tools/protoc-gen-lin --lin_out=src/testpb echo.proto
+lin build tests/grpc_peer.lin -o grpcpeer
+```
+
+This generates `Ping`, `Pong`, `Encode`, `Decode` and the typed `Echo_Say` client used by [the example](tests/grpc_peer.lin). Use standalone proto3 schemas with distinct, Lin-compatible message and field names. Supported singular fields are string, bytes, bool, int32, int64, uint32 and uint64. Both string and bytes map to Lin String. The generator rejects imports, enums, nested messages, repeated fields, maps, oneof, explicit optional fields, other scalar types and streaming RPCs.
+
+### Interoperability checks
+
+With the same test certificate and key as above, Node.js, and Python packages `grpcio` and `grpcio-tools`, run the following after generation.
+
+```sh
+lin test src/grpc --no-cache
+lin build tests/http2_peer.lin -o h2peer
+node tests/http2.mjs ./h2peer /path/to/test-cert.pem /path/to/test-key.pem
+mkdir -p .lin/py
+python3 -m grpc_tools.protoc -Itests/proto --python_out=.lin/py --grpc_python_out=.lin/py echo.proto
+PYTHONPATH=.lin/py python3 tests/grpc_test.py ./grpcpeer /path/to/test-cert.pem /path/to/test-key.pem
+```
