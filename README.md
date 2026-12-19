@@ -1,6 +1,22 @@
-# lin-tls
+# lin-grpc
 
-Package `tls` for Lin 0.16.1. TLS 1.2 and 1.3 clients and servers use OpenSSL 3 memory BIOs over `std.net.TcpStream`. Network addressing follows Lin's IPv4 resolver.
+A gRPC client and server over HTTP/2 for Lin 0.16.1. This repository includes the TLS implementation and shares the package name `tls` with [lin-tls](https://github.com/izouxv/lin-tls). Use this repository alone for `tls.grpc` and `tls.http2`. Both modules require OpenSSL 3 and nghttp2 shared libraries.
+
+## Current limitations
+
+- **Transport and authentication.** Connections use IPv4 TCP. TLS clients verify the server, including its name or IP address. Mutual TLS and IPv6 are unsupported. Cleartext mode requires explicit HTTP/2 prior knowledge (h2c) on both peers. There is no HTTP/1.1 upgrade path.
+- **Choosing an API.** The standalone `http2.Request` helper supports GET and POST with buffered responses up to 16 MiB. The compatibility helper `grpc.Unary` opens a new connection per call and expects one uncompressed response. Use `ClientConn.Invoke` for connection reuse, deadlines, gzip and retries. Use `ClientConn.Open` or generated clients for streaming.
+- **Message size.** `ClientConn` and `Server` buffer each complete message, even in streaming RPCs. By default, both the received payload and the decoded message must fit within 4 MiB. Set `ctx.limit` for responses and `server.limit` for requests, in bytes. Increasing a limit also increases potential memory use. Gzip is the only supported compression codec.
+- **Concurrency and backpressure.** Each stream supports one reader and one writer at a time. The server advertises 100 concurrent streams per connection. Incoming headers and trailers share a 64 KiB budget per stream. If another fragment or event arrives when the 512-entry receive queue is full, the stream resets. Read responses promptly or cancel the call.
+- **Timeouts and shutdown.** An RPC deadline can expire while the system resolver or TCP connection attempt is still running. `GracefulStop()` has no forced shutdown timeout. An unfinished TLS handshake or a long-lived stream can delay shutdown.
+- **Routing and retries.** Configure targets before use. Only `pick_first` and `round_robin` are available. Retries are off by default and apply only to explicitly idempotent unary calls that return `UNAVAILABLE` before initial response headers. Streaming calls are never replayed. xDS and channelz are unsupported.
+- **Code generation.** [protoc-gen-lin](tools/protoc-gen-lin) accepts self-contained proto3 schemas. It rejects imports, explicit `oneof` groups and extensions. Maps become lists of entry messages and enums become `I32` values. Unknown fields are discarded on decode, so decoding and re-encoding can lose data from newer schemas.
+
+### Verification and availability
+
+The [grpc-go interoperability suite](tests/interop/run.py) passed in both directions for all four RPC shapes over TLS and h2c on Apple Silicon macOS and Linux ARM64 and x86_64 containers. A separate macOS run required TLS 1.3 and verified ALPN `h2` in both directions. Windows x64 builds passed cross-compilation. Native Windows execution remains unverified.
+
+The package has not been published to the Lin registry. This repository does not yet include a license file.
 
 ## Runtime dependencies
 
@@ -10,7 +26,7 @@ Package `tls` for Lin 0.16.1. TLS 1.2 and 1.3 clients and servers use OpenSSL 3 
 | Linux x86_64 or ARM64 (glibc) | `libssl.so.3` and `libcrypto.so.3` |
 | Windows x64 | `libssl-3-x64.dll` and `libcrypto-3-x64.dll` from the same distribution beside the executable |
 
-## Usage
+## TLS stream usage
 
 ```lin
 import tls
@@ -52,7 +68,7 @@ Import `tls.http2` or `tls.grpc` when needed. These modules also require nghttp2
 
 ### Streaming and reusable connections
 
-The package name remains `tls` for source compatibility. Use the generated bindings or pass encoded messages directly. Both roles require verified TLS with ALPN h2 by default. Set `plain = true` explicitly on each role for cleartext prior-knowledge h2c.
+Use the generated bindings or pass encoded messages directly. By default, both roles require TLS with ALPN `h2`, and the client verifies the server. Set `plain = true` explicitly on each role for cleartext prior-knowledge h2c.
 
 ```lin
 import tls.grpc
@@ -71,9 +87,7 @@ pub fun Echo(conn: grpc.ClientConn, encoded: String) -> String ! grpc.Status {
 - `Open(ctx, path)` returns a stream. Use `Send`, `CloseSend`, `Recv` and `Cancel`. One reader and one writer can operate concurrently. `Recv` returns `.Ok(.None)` for clean completion, distinct from an empty message. Drain the response or cancel. `One` requires exactly one message and a successful end.
 - Create `grpc.Server.New(certFile, keyFile)`, register methods and interceptors before calling `Serve(listener)`. Serve owns the TCP listener. A handler returns `grpc.OK()` or `grpc.Error(code, message)`. Set headers before the first send. Server interceptors receive the stream and next handler. Call `GracefulStop()` outside a handler to stop accepting and drain active streams.
 - Call `EnableHealth()` after registration to serve Check, List and Watch. `SetServing(name, bool)` updates a service. `EnableReflection()` enables v1 and v1alpha service listing and lookup by filename or generated symbol. File descriptors are supplied by generated registration functions.
-- Both peers accept gzip. Set `ctx.compress = true` to compress requests. The server mirrors gzip for clients that advertise support. Each message has an independent compression history. The default receive limit is 4 MiB on both wire and decoded sizes. Set `ctx.limit` or `server.limit` in bytes. The two codec files under `src/grpc/gzip` are identical to the original pure Lin package `lin-gzip` at commit `9f62a4b`. No zlib or Go runtime is needed.
-
-The transport supports IPv4 and a bounded receive queue per stream. A slow consumer can trigger a reset when its queue fills. Deadlines can return before an underlying system resolver or TCP connect finishes. Open streams must finish or be cancelled before shutdown completes. The scopes here exclude xDS and channelz.
+- Both peers accept gzip. Set `ctx.compress = true` to compress requests. The server uses gzip for replies when the client sends `grpc-encoding: gzip` and advertises gzip support. Each message has an independent compression history. The two codec files under `src/grpc/gzip` are identical to the original pure Lin package `lin-gzip` at commit `9f62a4b`. No zlib or Go runtime is needed.
 
 See [the two-way example](tests/interop/peer.lin) for generated unary, client streaming, server streaming and bidirectional RPCs.
 
@@ -87,7 +101,7 @@ protoc -Itests/proto --plugin=protoc-gen-lin=tools/protoc-gen-lin --lin_out=src/
 lin build tests/grpc_peer.lin -o grpcpeer
 ```
 
-This generates `Ping`, `Pong`, `Encode`, `Decode` and the typed `Echo_Say` client used by [the example](tests/grpc_peer.lin). Use standalone proto3 schemas with distinct, Lin-compatible message and field names. The plugin also generates a typed client and registration functions for each method. It handles proto3 numeric scalars, strings and bytes (both Lin String), bool, enums as I32, optional presence, repeated fields including packed numbers, nested messages and maps as lists of entry messages. Use self-contained schemas with distinct Lin-compatible names. Imports, explicit oneof groups and extensions are unsupported. Unknown fields are skipped on decode.
+This generates `Ping`, `Pong`, `Encode`, `Decode` and the typed `Echo_Say` client used by [the example](tests/grpc_peer.lin). Use standalone proto3 schemas with distinct, Lin-compatible message and field names. The plugin also generates a typed client and registration functions for each method. It handles proto3 numeric scalars, strings and bytes (both Lin String), bool, enums as I32, optional presence, repeated fields including packed numbers, nested messages and maps as lists of entry messages.
 
 ### Interoperability checks
 
