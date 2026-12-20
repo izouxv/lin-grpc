@@ -1,6 +1,15 @@
 # lin-grpc
 
-A gRPC client and server over HTTP/2 for Lin 0.16.1. This repository includes the TLS implementation and shares the package name `tls` with [lin-tls](https://github.com/izouxv/lin-tls). Use this repository alone for `tls.grpc` and `tls.http2`. Both modules require OpenSSL 3 and nghttp2 shared libraries.
+**Experimental** · Lin 0.16.1 · OpenSSL 3 · nghttp2
+
+This repository provides a gRPC client and server over HTTP/2. It includes TLS and shares the package name `tls` with [lin-tls](https://github.com/izouxv/lin-tls). Use this repository alone for `tls.grpc` and `tls.http2`. Compatibility work targets grpc-go v1.86.0. See [test coverage](#verification-and-availability) for the remaining gaps.
+
+## Supported features
+
+- Unary, client-streaming, server-streaming and bidirectional RPCs over TLS with ALPN `h2` or explicit h2c. [Generated bindings](#protoc-gen-lin) include typed clients and server registration.
+- Multiplexed streams, half-close, cancellation, deadlines, interceptors, ordered metadata, structured error details and pure Lin gzip.
+- [Connection state and keepalive](#connection-state-and-keepalive), runtime address updates, `pick_first`, `round_robin`, opt-in unary retries and graceful server shutdown.
+- Optional health checks, reflection and server-side ORCA reports. Go is used for interoperability testing and is not a runtime dependency.
 
 ## Current limitations
 
@@ -10,16 +19,36 @@ A gRPC client and server over HTTP/2 for Lin 0.16.1. This repository includes th
 - **Concurrency and backpressure.** Each stream supports one reader and one writer at a time. The server advertises 100 concurrent streams per connection. Incoming headers and trailers share a 64 KiB budget per stream. If another fragment or event arrives when the 512-entry receive queue is full, the stream resets. Read responses promptly or cancel the call.
 - **Timeouts and shutdown.** An RPC deadline can expire while the system resolver or TCP connection attempt is still running. `GracefulStop()` has no forced shutdown timeout. An unfinished TLS handshake or a long-lived stream can delay shutdown.
 - **Linux ARM64 reconnects.** One TLS loopback run stalled after clearing and restoring the address list. A bounded rerun and a separate 25-cycle address replacement test passed. The cause has not been established. Run the suite with its process timeouts enabled.
-- **Routing and retries.** Set initial targets before use and use `UpdateAddresses` for later changes. Only `pick_first` and `round_robin` are available. Retries are off by default and apply only to explicitly idempotent unary calls that return `UNAVAILABLE` before initial response headers. Streaming calls are never replayed. xDS and channelz are unsupported.
+- **Discovery and routing.** Hostnames use IPv4 DNS at dial time. There is no background DNS refresh. Call `UpdateAddresses` to replace endpoints. Existing streams drain on removed connections. Only `pick_first` and `round_robin` are available. ORCA reports do not influence client routing. xDS and channelz are unsupported.
+- **Call policy.** There is no grpc-go JSON service configuration or `WaitForReady` option. Retries are off by default. Only explicitly idempotent unary calls can retry after `UNAVAILABLE` before initial response headers. Streaming calls are never replayed.
+- **Keepalive.** Each peer enables PING independently. Keepalive is off by default. The client does not increase the PING interval after a `too_many_pings` GOAWAY. Server connection age has no random jitter. See [timer settings](#connection-state-and-keepalive) before enabling idle PINGs.
 - **Code generation.** [protoc-gen-lin](tools/protoc-gen-lin) accepts self-contained proto3 schemas. It rejects imports, explicit `oneof` groups and extensions. Maps become lists of entry messages and enums become `I32` values. Unknown fields are discarded on decode, so decoding and re-encoding can lose data from newer schemas.
 
 On macOS and Linux the transport sets `MSG_NOSIGNAL` per write. [The send helper](src/send.lin) uses Lin 0.16.1 TCP field offsets and netpoll functions. Recheck these when upgrading Lin. Windows uses the standard TCP sender.
 
 ### Verification and availability
 
-The [grpc-go interoperability suite](tests/interop/run.py) passed in both directions for all four RPC shapes over TLS and h2c on Apple Silicon macOS and Linux ARM64 and x86_64 containers. A separate macOS run required TLS 1.3 and verified ALPN `h2` in both directions. Windows x64 builds passed cross-compilation. Native Windows execution remains unverified.
+The [three-way RPC suite](tests/interop/run.py) exercises all four RPC shapes. The separate [TestService checks](#lin-client-against-grpctestingtestservice) use the 18 scenarios from grpc-go v1.86.0. The table summarizes previous runs. Each reported runtime pass covers both TLS and h2c.
 
-The package has not been published to the Lin registry. This repository does not yet include a license file.
+| Platform | RPC suite | TestService scenarios |
+| --- | --- | --- |
+| macOS Apple Silicon | All three directions passed | 18/18 each for Lin → Go, Go → Lin and Lin → Lin |
+| Linux ARM64 container | Lin ↔ Go passed | 18/18 for Lin → Lin |
+| Linux x86_64 container | Lin ↔ Go passed | No recorded TestService result |
+| Windows x64 | Cross-compiled only | Native execution unverified |
+
+A separate macOS run verified TLS 1.3 and ALPN `h2` from Lin to Go and from Go to Lin. The Linux ARM64 reconnect issue above remains open.
+
+**Upstream test coverage.** The [case inventory](tests/grpc-go/cases.tsv) tracks named tests separately from interoperability scenarios. Only fully ported cases count as equivalent passes. The first row is a subset of the second.
+
+| grpc-go v1.86.0 scope | Ported and passed | Partial | Deliberate differences | Pending | Excluded | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Root, `test` and `internal/transport` directly | 69 | 55 | 19 | 371 | 38 | 552 |
+| All indexed packages | 78 | 64 | 19 | 1,142 | 925 | 2,228 |
+
+The 19 differences preserve the 64 KiB header budget and the explicit unary retry policy. For example, `TestInvokeLargeErr` expects a 1 MiB error message, which exceeds the header budget. See [how to run the ports](#grpc-go-v1860-test-ports) for the counting rules and test commands.
+
+The package has not been published to the Lin registry. There is no project-wide license file. The [license](tests/grpc-go/LICENSE) and [notice](tests/grpc-go/NOTICE.txt) under `tests/grpc-go` accompany the upstream test material.
 
 ## Runtime dependencies
 
