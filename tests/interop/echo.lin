@@ -5,22 +5,17 @@ import std.net
 import std.os
 import std.strings
 
-fun Echo(call: testpb.TransferEchoServer) -> grpc.Status {
-	let request = match call.Recv() {
-		.Ok(v) => v
-		.Err(e) => {
-			return e
-		}
+struct EchoService {}
+
+def EchoService: testpb.TransferServer {
+	pub fun Echo(self, ctx: grpc.Context, request: testpb.Chunk) -> testpb.Chunk ! grpc.Status {
+		let codec = if ctx.compress { "gzip" } else { "identity" }
+		ctx.trailers.Push(.("echo-codec", codec))
+		.Ok(request)
 	}
-	let codec = if call.stream.context.compress { "gzip" } else { "identity" }
-	call.stream.context.trailers.Push(.("echo-codec", codec))
-	if let .Err(e) = call.Send(request) {
-		return e
-	}
-	grpc.OK()
 }
 
-fun Check(client: testpb.TransferClient, data: String, compress: Bool) -> Unit ! String {
+fun Check(client: dyn testpb.TransferClient, data: String, compress: Bool) -> Unit ! String {
 	var ctx = grpc.Context.New()
 	ctx.TimeoutMillis(5000)
 	ctx.compress = compress
@@ -41,7 +36,7 @@ fun Check(client: testpb.TransferClient, data: String, compress: Bool) -> Unit !
 fun Run(cert: String, key: String, plain: Bool) -> Unit ! String {
 	var server = grpc.Server.New(cert, key)
 	server.plain = plain
-	testpb.RegisterTransferEcho(server, Echo)
+	testpb.RegisterTransferServer(server, EchoService{})
 	let listener = try net.TcpListener.Listen("127.0.0.1", 0)
 	let port = listener.Port()
 	let finished = Channel[String].New(1)
@@ -54,7 +49,7 @@ fun Run(cert: String, key: String, plain: Bool) -> Unit ! String {
 	}
 	var conn = grpc.ClientConn.New("127.0.0.1", port, cert)
 	conn.plain = plain
-	let client = testpb.TransferClient{ conn: conn }
+	let client = testpb.NewTransferClient(conn)
 	let buf = StringBuilder.New()
 	buf.AppendByte(0)
 	buf.AppendByte(255)
@@ -68,7 +63,7 @@ fun Run(cert: String, key: String, plain: Bool) -> Unit ! String {
 	result
 }
 
-fun RoundTrip(client: testpb.TransferClient, payload: String) -> Unit ! String {
+fun RoundTrip(client: dyn testpb.TransferClient, payload: String) -> Unit ! String {
 	try Check(client, "", false)
 	try Check(client, payload, false)
 	try Check(client, payload, true)

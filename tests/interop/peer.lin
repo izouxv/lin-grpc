@@ -12,61 +12,90 @@ fun Config() -> grpc.Context {
 	ctx
 }
 
-fun Echo(r: testpb.TransferEchoServer, x: testpb.Chunk) -> grpc.Status {
-	if x.data == "reject" { return grpc.Error(3, "bad + 请求") }
-	if !r.stream.context.compress { return grpc.Error(3, "missing gzip") }
-	for pair in r.stream.context.metadata {
-		if pair.0 == "trace-bin" {
-			r.stream.context.headers.Push(.("seen-bin", pair.1))
-		}
-	}
-	r.stream.context.trailers.Push(.("done", "yes"))
-	if let .Err(e) = r.Send(x) {
-		return e
-	}
-	grpc.OK()
+struct Transfer {
+	server: grpc.Server
 }
 
-fun Expand(r: testpb.TransferExpandServer) -> grpc.Status {
-	let x = match r.Recv() {
-		.Ok(v) => v
-		.Err(e) => {
-			return e
+def Transfer: testpb.TransferServer {
+	pub fun Echo(self, ctx: grpc.Context, x: testpb.Chunk) -> testpb.Chunk ! grpc.Status {
+		if x.data == "drain" {
+			let server = self.server
+			_ = spawn { server.GracefulStop() }
+			time.SleepMillis(20)
 		}
-	}
-	if let .Err(e) = r.Send(x) {
-		return e
-	}
-	if let .Err(e) = r.Send(x) {
-		return e
-	}
-	grpc.OK()
-}
-
-fun Collect(r: testpb.TransferCollectServer) -> grpc.Status {
-	let buf = StringBuilder.New()
-	for {
-		let msg = match r.Recv() {
-			.Ok(v) => v
-			.Err(e) => {
-				return e
+		if x.data == "reject" { return .Err(grpc.Error(3, "bad + 请求")) }
+		if !ctx.compress { return .Err(grpc.Error(3, "missing gzip")) }
+		for pair in ctx.metadata {
+			if pair.0 == "trace-bin" {
+				ctx.headers.Push(.("seen-bin", pair.1))
 			}
 		}
-		if let .Some(v) = msg {
-			buf.Append(v.data)
-		} else {
-			break
+		ctx.trailers.Push(.("done", "yes"))
+		.Ok(x)
+	}
+
+	pub fun Expand(self, x: testpb.Chunk, r: testpb.Transfer_ExpandServer) -> grpc.Status {
+		if let .Err(e) = r.Send(x) {
+			return e
 		}
+		if let .Err(e) = r.Send(x) {
+			return e
+		}
+		grpc.OK()
 	}
-	if let .Err(e) = r.Send(testpb.Chunk{ data: buf.Build() }) {
-		return e
+
+	pub fun Collect(self, r: testpb.Transfer_CollectServer) -> grpc.Status {
+		let buf = StringBuilder.New()
+		for {
+			let msg = match r.Recv() {
+				.Ok(v) => v
+				.Err(e) => {
+					return e
+				}
+			}
+			if let .Some(v) = msg {
+				buf.Append(v.data)
+			} else {
+				break
+			}
+		}
+		if let .Err(e) = r.SendAndClose(testpb.Chunk{ data: buf.Build() }) {
+			return e
+		}
+		grpc.OK()
 	}
-	grpc.OK()
+
+	pub fun Chat(self, r: testpb.Transfer_ChatServer) -> grpc.Status {
+		for item in r.Context().metadata {
+			if item.0 == "push" && item.1 == "yes" {
+				if let .Err(e) = Push(r) {
+					return e
+				}
+				return grpc.OK()
+			}
+		}
+		for {
+			let msg = match r.Recv() {
+				.Ok(v) => v
+				.Err(e) => {
+					return e
+				}
+			}
+			if let .Some(v) = msg {
+				if let .Err(e) = r.Send(v) {
+					return e
+				}
+			} else {
+				break
+			}
+		}
+		grpc.OK()
+	}
 }
 
 // Send before the first request message. The final response must follow
 // client half-close, so a ping-pong implementation cannot pass this case.
-fun Push(r: testpb.TransferChatServer) -> Unit ! grpc.Status {
+fun Push(r: testpb.Transfer_ChatServer) -> Unit ! grpc.Status {
 	try r.Send(testpb.Chunk{ data: "ready" })
 	let sent = Channel[Bool].New(1)
 	_ = spawn {
@@ -92,34 +121,7 @@ fun Push(r: testpb.TransferChatServer) -> Unit ! grpc.Status {
 	r.Send(testpb.Chunk{ data: "done" })
 }
 
-fun Chat(r: testpb.TransferChatServer) -> grpc.Status {
-	for item in r.stream.context.metadata {
-		if item.0 == "push" && item.1 == "yes" {
-			if let .Err(e) = Push(r) {
-				return e
-			}
-			return grpc.OK()
-		}
-	}
-	for {
-		let msg = match r.Recv() {
-			.Ok(v) => v
-			.Err(e) => {
-				return e
-			}
-		}
-		if let .Some(v) = msg {
-			if let .Err(e) = r.Send(v) {
-				return e
-			}
-		} else {
-			break
-		}
-	}
-	grpc.OK()
-}
-
-fun Streams(c: testpb.TransferClient, x: testpb.Chunk) -> Unit ! grpc.Status {
+fun Streams(c: dyn testpb.TransferClient, x: testpb.Chunk) -> Unit ! grpc.Status {
 	let a = try c.Expand(Config(), x)
 	for i in [1, 2] {
 		let v = try a.Recv()
@@ -132,8 +134,7 @@ fun Streams(c: testpb.TransferClient, x: testpb.Chunk) -> Unit ! grpc.Status {
 	let b = try c.Collect(Config())
 	try b.Send(x)
 	try b.Send(x)
-	try b.CloseSend()
-	let merged = try b.Recv()
+	let merged = try b.CloseAndRecv()
 	if merged.data != x.data + x.data {
 		return .Err(grpc.Error(13, "collect mismatch"))
 	}
@@ -181,7 +182,7 @@ fun Client(port: I64) -> Unit ! grpc.Status {
 		if path == "/denied" { return grpc.Error(7, "denied") }
 		grpc.OK()
 	})
-	let c = testpb.TransferClient{ conn: conn }
+	let c = testpb.NewTransferClient(conn)
 	let x = testpb.Chunk{ data: "abc".Repeat(25000) }
 	let ctx = Config()
 	ctx.metadata.Push(.("trace-bin", "你好"))
@@ -295,7 +296,7 @@ fun Client(port: I64) -> Unit ! grpc.Status {
 	defer {
 		balanced.Close()
 	}
-	let rr = testpb.TransferClient{ conn: balanced }
+	let rr = testpb.NewTransferClient(balanced)
 	for expected in [port, other, port] {
 		let id = try rr.Echo(Config(), testpb.Chunk{ data: "id" })
 		if id.data != I64ToString(expected) {
@@ -310,7 +311,7 @@ fun Client(port: I64) -> Unit ! grpc.Status {
 		}
 		var deadline = Config()
 		deadline.TimeoutMillis(75)
-		match stalled.Invoke(deadline, "/test.Transfer/Echo", "") {
+		match testpb.NewTransferClient(stalled).Echo(deadline, testpb.Chunk{ data: "" }) {
 			.Err(e) => {
 				if e.code != 4 { return .Err(e) }
 			}
@@ -350,22 +351,7 @@ pub fun Main() -> I64 {
 			s.context.trailers.Push(.("intercepted", "yes"))
 			next(s)
 		})
-		testpb.RegisterTransferEcho(server, (r: testpb.TransferEchoServer) => {
-			let x = match r.Recv() {
-				.Ok(v) => v
-				.Err(e) => {
-					return e
-				}
-			}
-			if x.data == "drain" {
-				_ = spawn { server.GracefulStop() }
-				time.SleepMillis(20)
-			}
-			Echo(r, x)
-		})
-		testpb.RegisterTransferExpand(server, Expand)
-		testpb.RegisterTransferCollect(server, Collect)
-		testpb.RegisterTransferChat(server, Chat)
+		testpb.RegisterTransferServer(server, Transfer{ server: server })
 		server.EnableHealth()
 		server.EnableReflection()
 		let l = match net.TcpListener.Listen("127.0.0.1", 0) {

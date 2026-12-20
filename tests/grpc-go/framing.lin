@@ -157,6 +157,20 @@ fun Cases(c: grpc.ClientConn) -> Unit ! grpc.Status {
 		}
 		Println("PASS " + kind)
 	}
+	// Unary RPCs must receive exactly one complete message, including an empty one.
+	for kind in ["eof", "multiple", "short"] {
+		let stream = try Read(c, kind)
+		match stream.One() {
+			.Err(e) => {
+				if e.code != 13 { return .Err(e) }
+			}
+			.Ok(_) => {
+				return .Err(grpc.Error(13, "accepted unary " + kind))
+			}
+		}
+	}
+	let empty = try Read(c, "empty")
+	if try empty.One() != "" { return .Err(grpc.Error(13, "bad empty response")) }
 	Println("PASS TestReadGivesSameErrorAfterAnyErrorOccurs")
 	.Ok(.())
 }

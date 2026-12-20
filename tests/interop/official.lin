@@ -11,25 +11,15 @@ fun Body(size: I32) -> officialpb.Payload {
 	officialpb.Payload{ type: 0; body: b.Build().Repeat(size as I64) }
 }
 
-fun EchoMetadata(s: grpc.Stream) {
-	for item in s.context.metadata {
+fun EchoMetadata(ctx: grpc.Context) {
+	for item in ctx.metadata {
 		if item.0 == "x-grpc-test-echo-initial" {
-			s.context.headers.Push(item)
+			ctx.headers.Push(item)
 		}
 		if item.0 == "x-grpc-test-echo-trailing-bin" {
-			s.context.trailers.Push(item)
+			ctx.trailers.Push(item)
 		}
 	}
-}
-
-fun Empty(r: officialpb.TestServiceEmptyCallServer) -> grpc.Status {
-	if let .Err(e) = r.Recv() {
-		return e
-	}
-	if let .Err(e) = r.Send(officialpb.Empty{}) {
-		return e
-	}
-	grpc.OK()
 }
 
 fun Report(input: officialpb.TestOrcaReport) -> String {
@@ -48,61 +38,7 @@ fun Report(input: officialpb.TestOrcaReport) -> String {
 	report.Encode()
 }
 
-fun Unary(r: officialpb.TestServiceUnaryCallServer) -> grpc.Status {
-	EchoMetadata(r.stream)
-	let req = match r.Recv() {
-		.Ok(v) => v
-		.Err(e) => {
-			return e
-		}
-	}
-	if let .Some(st) = req.response_status {
-		if st.code != 0 { return grpc.Error(st.code as I64, st.message) }
-	}
-	if req.response_size < 0 || req.response_size > 4194304 || req.response_type != 0 {
-		return grpc.Error(3, "bad payload")
-	}
-	if let .Some(metrics) = req.orca_per_query_report {
-		r.stream.SetORCAReport(Report(metrics))
-	}
-	let msg = officialpb.SimpleResponse{
-		payload: .Some(Body(req.response_size))
-		username: ""
-		oauth_scope: ""
-		server_id: if req.fill_server_id { "lin-1" } else { "" }
-		grpclb_route_type: 0
-		hostname: ""
-	}
-	if let .Err(e) = r.Send(msg) {
-		return e
-	}
-	grpc.OK()
-}
-
-fun Input(r: officialpb.TestServiceStreamingInputCallServer) -> grpc.Status {
-	var n = 0
-	for {
-		let next = match r.Recv() {
-			.Ok(v) => v
-			.Err(e) => {
-				return e
-			}
-		}
-		if let .Some(req) = next {
-			if let .Some(p) = req.payload {
-				n += p.body.Len()
-			}
-		} else {
-			break
-		}
-	}
-	if let .Err(e) = r.Send(officialpb.StreamingInputCallResponse{ aggregated_payload_size: n as I32 }) {
-		return e
-	}
-	grpc.OK()
-}
-
-fun Respond(s: grpc.Stream, req: officialpb.StreamingOutputCallRequest) -> grpc.Status {
+fun Respond(send: (officialpb.StreamingOutputCallResponse) -> Unit ! grpc.Status, req: officialpb.StreamingOutputCallRequest) -> grpc.Status {
 	if let .Some(st) = req.response_status {
 		if st.code != 0 { return grpc.Error(st.code as I64, st.message) }
 	}
@@ -114,55 +50,100 @@ fun Respond(s: grpc.Stream, req: officialpb.StreamingOutputCallRequest) -> grpc.
 			time.SleepNanos(item.interval_us as I64 * 1000)
 		}
 		let msg = officialpb.StreamingOutputCallResponse{ payload: .Some(Body(item.size)); peer_socket_address: "" }
-		if let .Err(e) = s.Send(msg.Encode()) {
+		if let .Err(e) = send(msg) {
 			return e
 		}
 	}
 	grpc.OK()
 }
 
-fun Output(r: officialpb.TestServiceStreamingOutputCallServer) -> grpc.Status {
-	let req = match r.Recv() {
-		.Ok(v) => v
-		.Err(e) => {
-			return e
-		}
-	}
-	Respond(r.stream, req)
+struct TestService {
+	current: Mutex[String]
 }
 
-fun Duplex(r: officialpb.TestServiceFullDuplexCallServer, current: Mutex[String]) -> grpc.Status {
-	EchoMetadata(r.stream)
-	for {
-		let next = match r.Recv() {
-			.Ok(v) => v
-			.Err(e) => {
-				return e
-			}
-		}
-		if let .Some(req) = next {
-			if let .Some(metrics) = req.orca_oob_report {
-				current.Set(Report(metrics))
-			}
-			let st = Respond(r.stream, req)
-			if st.code != 0 { return st }
-		} else {
-			break
-		}
+def TestService: officialpb.TestServiceServer {
+	pub fun EmptyCall(self, ctx: grpc.Context, req: officialpb.Empty) -> officialpb.Empty ! grpc.Status {
+		.Ok(officialpb.Empty{})
 	}
-	grpc.OK()
+
+	pub fun UnaryCall(self, ctx: grpc.Context, req: officialpb.SimpleRequest) -> officialpb.SimpleResponse ! grpc.Status {
+		EchoMetadata(ctx)
+		if let .Some(st) = req.response_status {
+			if st.code != 0 { return .Err(grpc.Error(st.code as I64, st.message)) }
+		}
+		if req.response_size < 0 || req.response_size > 4194304 || req.response_type != 0 {
+			return .Err(grpc.Error(3, "bad payload"))
+		}
+		if let .Some(metrics) = req.orca_per_query_report {
+			grpc.SetMetadata(ctx.trailers, "endpoint-load-metrics-bin", [Report(metrics)])
+		}
+		let msg = officialpb.SimpleResponse{
+			payload: .Some(Body(req.response_size))
+			username: ""
+			oauth_scope: ""
+			server_id: if req.fill_server_id { "lin-1" } else { "" }
+			grpclb_route_type: 0
+			hostname: ""
+		}
+		.Ok(msg)
+	}
+
+	pub fun StreamingInputCall(self, r: officialpb.TestService_StreamingInputCallServer) -> grpc.Status {
+		var n = 0
+		for {
+			let next = match r.Recv() {
+				.Ok(v) => v
+				.Err(e) => {
+					return e
+				}
+			}
+			if let .Some(req) = next {
+				if let .Some(p) = req.payload {
+					n += p.body.Len()
+				}
+			} else {
+				break
+			}
+		}
+		if let .Err(e) = r.SendAndClose(officialpb.StreamingInputCallResponse{ aggregated_payload_size: n as I32 }) {
+			return e
+		}
+		grpc.OK()
+	}
+
+	pub fun StreamingOutputCall(self, req: officialpb.StreamingOutputCallRequest, r: officialpb.TestService_StreamingOutputCallServer) -> grpc.Status {
+		Respond((msg: officialpb.StreamingOutputCallResponse) => r.Send(msg), req)
+	}
+
+	pub fun FullDuplexCall(self, r: officialpb.TestService_FullDuplexCallServer) -> grpc.Status {
+		EchoMetadata(r.Context())
+		for {
+			let next = match r.Recv() {
+				.Ok(v) => v
+				.Err(e) => {
+					return e
+				}
+			}
+			if let .Some(req) = next {
+				if let .Some(metrics) = req.orca_oob_report {
+					self.current.Set(Report(metrics))
+				}
+				let st = Respond((msg: officialpb.StreamingOutputCallResponse) => r.Send(msg), req)
+				if st.code != 0 { return st }
+			} else {
+				break
+			}
+		}
+		grpc.OK()
+	}
 }
 
 pub fun Main() -> I64 {
 	var server = grpc.Server.New(os.Env("CERT"), os.Env("KEY"))
 	server.plain = os.Env("CERT") == ""
-	officialpb.RegisterTestServiceEmptyCall(server, Empty)
-	officialpb.RegisterTestServiceUnaryCall(server, Unary)
-	officialpb.RegisterTestServiceStreamingInputCall(server, Input)
-	officialpb.RegisterTestServiceStreamingOutputCall(server, Output)
 	let current = Mutex[String].New("")
 	server.EnableORCA(() => current.Get())
-	officialpb.RegisterTestServiceFullDuplexCall(server, (r: officialpb.TestServiceFullDuplexCallServer) => Duplex(r, current))
+	officialpb.RegisterTestServiceServer(server, TestService{ current: current })
 	let l = match net.TcpListener.Listen("127.0.0.1", 0) {
 		.Ok(v) => v
 		.Err(e) => {

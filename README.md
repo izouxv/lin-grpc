@@ -13,27 +13,47 @@ This repository provides a gRPC client and server over HTTP/2. It includes TLS a
 
 ## Echo server and client
 
-Install the [runtime dependencies](#runtime-dependencies) and save both files in the repository root. This local demo uses cleartext HTTP/2 (h2c) on loopback and sends raw bytes, so it needs no certificates or `protoc`.
+Install the [runtime dependencies](#runtime-dependencies), `protoc` and the Python 3 package `protobuf`. Save these files in the repository root. The demo uses h2c on loopback, so it needs no certificates.
+
+**Service definition** · `echo.proto`
+
+```proto
+syntax = "proto3";
+package demo;
+
+message Message { string text = 1; }
+
+service Echo {
+  rpc Say(Message) returns (Message);
+}
+```
+
+Generate the Lin client and server interfaces together.
+
+```sh
+mkdir -p src/pb
+protoc -I. --plugin=protoc-gen-lin=tools/protoc-gen-lin --lin_out=src/pb echo.proto
+```
 
 **Server** · `server.lin`
 
 ```lin
 import std.net
 import tls.grpc
+import tls.pb
 
-fun Echo(s: grpc.Stream) -> grpc.Status {
-    let data = match s.One() {
-        .Ok(v) => v
-        .Err(e) => { return e }
+struct Service {}
+
+def Service: pb.EchoServer {
+    pub fun Say(self, ctx: grpc.Context, req: pb.Message) -> pb.Message ! grpc.Status {
+        .Ok(req)
     }
-    if let .Err(e) = s.Send(data) { return e }
-    grpc.OK()
 }
 
 pub fun Main() {
     var server = grpc.Server.New("", "")
     server.plain = true
-    server.Register("/demo.Echo/Say", Echo)
+    pb.RegisterEchoServer(server, Service{})
     match net.TcpListener.Listen("127.0.0.1", 50051) {
         .Ok(listener) => {
             Println("Listening on 127.0.0.1:50051")
@@ -48,13 +68,15 @@ pub fun Main() {
 
 ```lin
 import tls.grpc
+import tls.pb
 
 pub fun Main() {
     var conn = grpc.ClientConn.New("127.0.0.1", 50051, "")
     conn.plain = true
     defer { conn.Close() }
-    match conn.Invoke(grpc.Context.New(), "/demo.Echo/Say", "hello") {
-        .Ok(reply) => Println(reply)
+    let client = pb.NewEchoClient(conn)
+    match client.Say(grpc.Context.New(), pb.Message{ text: "hello" }) {
+        .Ok(reply) => Println(reply.text)
         .Err(e) => Println(e.message)
     }
 }
@@ -65,7 +87,7 @@ Run `lin run server.lin` in one terminal. Once it starts listening, run `lin run
 ## Current limitations
 
 - **Transport and authentication.** Connections use IPv4 TCP. TLS clients verify the server, including its name or IP address. Mutual TLS and IPv6 are unsupported. Cleartext mode requires explicit HTTP/2 prior knowledge (h2c) on both peers. There is no HTTP/1.1 upgrade path.
-- **Choosing an API.** The standalone `http2.Request` helper supports GET and POST with buffered responses up to 16 MiB. The compatibility helper `grpc.Unary` opens a new connection per call and expects one uncompressed response. Use `ClientConn.Invoke` for connection reuse, deadlines, gzip and retries. Use `ClientConn.Open` or generated clients for streaming.
+- **Generated code compatibility.** Regenerate existing bindings with the current plugin. The standalone `grpc.Unary` helper, generated unary shortcuts and per-method registration functions have been removed. Each service now has a client constructor and a single server registration function.
 - **Message size.** `ClientConn` and `Server` buffer each complete message, even in streaming RPCs. By default, both the received payload and the decoded message must fit within 4 MiB. Set `ctx.limit` for responses and `server.limit` for requests, in bytes. Increasing a limit also increases potential memory use. Gzip is the only supported compression codec.
 - **Concurrency and backpressure.** Each stream supports one reader and one writer at a time. The server advertises 100 concurrent streams per connection. Incoming headers and trailers share a 64 KiB budget per stream. If another fragment or event arrives when the 512-entry receive queue is full, the stream resets. Read responses promptly or cancel the call.
 - **Timeouts and shutdown.** An RPC deadline can expire while the system resolver or TCP connection attempt is still running. `GracefulStop()` has no forced shutdown timeout. An unfinished TLS handshake or a long-lived stream can delay shutdown.
@@ -79,7 +101,7 @@ On macOS and Linux the transport sets `MSG_NOSIGNAL` per write. [The send helper
 
 ### Verification and availability
 
-The [three-way RPC suite](tests/interop/run.py) exercises all four RPC shapes. The separate [TestService checks](#lin-client-against-grpctestingtestservice) use the 18 scenarios from grpc-go v1.86.0. The table summarizes previous runs. Each reported runtime pass covers both TLS and h2c.
+The [three-way RPC suite](tests/interop/run.py) exercises all four RPC shapes. The separate [TestService checks](#lin-client-against-grpctestingtestservice) use the 18 scenarios from grpc-go v1.86.0. The service-level bindings ran on macOS and cross-compiled for Linux ARM64 and Windows x64. Linux runtime results below predate this API change. Each reported runtime pass covers both TLS and h2c.
 
 | Platform | RPC suite | TestService scenarios |
 | --- | --- | --- |
@@ -147,31 +169,31 @@ On Windows use `peer.exe` and pass its path to Python. The loopback tests check 
 Import `tls.http2` or `tls.grpc` when needed. These modules also require nghttp2. Install `libnghttp2` with Homebrew on Apple Silicon, `libnghttp2.so.14` on Linux or `libnghttp2-14.dll` on Windows x64.
 
 - `http2.Request(host, port, caFile, method, path, contentType, body)` returns `std.http.Response ! String`. It opens one verified h2 connection per GET or POST. Headers and trailers share a lowercase last-value map. Responses are buffered with limits of 64 KiB of header list size and 16 MiB of body.
-- `grpc.Unary(host, port, caFile, "/demo.Echo/Say", encodedMessage)` accepts and returns serialized protobuf bytes. It requires one uncompressed response and a successful gRPC status.
 
 ### Streaming and reusable connections
 
-Use the generated bindings or pass encoded messages directly. By default, both roles require TLS with ALPN `h2`, and the client verifies the server. Set `plain = true` explicitly on each role for cleartext prior-knowledge h2c.
+Use the bindings generated in the [Echo demo](#echo-server-and-client). By default, both roles require TLS with ALPN `h2`, and the client verifies the server. Set `plain = true` explicitly on each role for cleartext prior-knowledge h2c.
 
 ```lin
 import tls.grpc
+import tls.pb
 
-pub fun Echo(conn: grpc.ClientConn, encoded: String) -> String ! grpc.Status {
+pub fun Echo(client: dyn pb.EchoClient, text: String) -> pb.Message ! grpc.Status {
     var ctx = grpc.Context.New()
     ctx.TimeoutMillis(3000)
     ctx.compress = true
     ctx.metadata.Push(.("request-id", "example"))
-    conn.Invoke(ctx, "/test.Transfer/Echo", encoded)
+    client.Say(ctx, pb.Message{ text: text })
 }
 ```
 
 - Create a shared `grpc.ClientConn.New(host, port, caFile)`, configure it before use and call `Close()` when finished. Append endpoints to `targets` and set `policy` to `pick_first` (default) or `round_robin`. One HTTP/2 session is reused per selected endpoint. After GOAWAY, new calls use a replacement session while existing streams drain. Client interceptors run before opening each attempt.
-- Create a fresh `grpc.Context.New()` per call. `metadata`, `headers` and `trailers` are lists of key and value pairs. Use lowercase keys and raw bytes for `-bin` values. Read response metadata after receiving the response. Only unary `Invoke` retries, and only for UNAVAILABLE before initial headers when `idempotent = true` and `attempts > 1`. The same deadline applies to all attempts.
-- `Open(ctx, path)` returns a stream. Use `Send`, `CloseSend`, `Recv` and `Cancel`. One reader and one writer can operate concurrently. `Recv` returns `.Ok(.None)` for clean completion, distinct from an empty message. Drain the response or cancel. `One` requires exactly one message and a successful end.
-- Create `grpc.Server.New(certFile, keyFile)`, register methods and interceptors before calling `Serve(listener)`. Serve owns the TCP listener. A handler returns `grpc.OK()` or `grpc.Error(code, message)`. Set headers before the first send. Server interceptors receive the stream and next handler. Call `GracefulStop()` outside a handler to stop accepting and drain active streams.
+- Create a fresh `grpc.Context.New()` per call. `metadata`, `headers` and `trailers` are lists of key and value pairs. Use lowercase keys and raw bytes for `-bin` values. Read response metadata after receiving the response. Only unary calls retry, and only for UNAVAILABLE before initial headers when `idempotent = true` and `attempts > 1`. The same deadline applies to all attempts.
+- Each stream supports one reader and one writer concurrently. `Recv()` returns `.Ok(.None)` for clean completion. An empty message is still a value. Drain the response or call `ctx.Cancel()`.
+- Create `grpc.Server.New(certFile, keyFile)`, register each service and configure interceptors before calling `Serve(listener)`. Serve owns the TCP listener. Set headers before the first send. Server interceptors receive the stream and next handler. Call `GracefulStop()` outside a handler to stop accepting and drain active streams.
 - Call `EnableHealth()` after registration to serve Check, List and Watch. `SetServing(name, bool)` updates a service. `EnableReflection()` enables v1 and v1alpha service listing and lookup by filename or generated symbol. File descriptors are supplied by generated registration functions.
 - Both peers accept gzip. Set `ctx.compress = true` to compress requests. The server uses gzip for replies when the client sends `grpc-encoding: gzip` and advertises gzip support. Each message has an independent compression history. The two codec files under `src/grpc/gzip` are identical to the original pure Lin package `lin-gzip` at commit `9f62a4b`. No zlib or Go runtime is needed.
-- For optional ORCA v3 server reporting, call `stream.SetORCAReport(bytes)` in a handler for a per-RPC trailer. Register `server.EnableORCA(() => current.Get())` before serving to publish out-of-band reports. Both take serialized `OrcaLoadReport` bytes. The provider must be concurrency-safe and return promptly. Subscribers receive a report immediately, then at their requested interval with a one-second minimum. Both features are opt-in and leave client balancing unchanged.
+- For optional ORCA v3 server reporting, set the per-RPC trailer with `grpc.SetMetadata(ctx.trailers, "endpoint-load-metrics-bin", [report])` in a unary handler. Register `server.EnableORCA(() => current.Get())` before serving to publish out-of-band reports. Both take serialized `OrcaLoadReport` bytes. The provider must be concurrency-safe and return promptly. Subscribers receive a report immediately, then at their requested interval with a one-second minimum. Both features are opt-in and leave client balancing unchanged.
 
 See [the three-way example](tests/interop/peer.lin) for generated unary, client streaming, server streaming and bidirectional RPCs.
 
@@ -196,9 +218,9 @@ Server enforcement activates with keepalive, idle or age limits, a positive mini
 
 ### Metadata and status details
 
-Use `grpc.CopyMetadata(md)`, `grpc.JoinMetadata([a, b])`, `grpc.GetMetadata(md, key)`, `grpc.SetMetadata(md, key, values)`, `grpc.AppendMetadata(md, key, values)` and `grpc.DeleteMetadata(md, key)`. Helpers normalize key case and preserve the order of values for each key. A server can flush accumulated headers with `stream.SendHeader(extra)` before sending a message. A second call returns an error.
+Use `grpc.CopyMetadata(md)`, `grpc.JoinMetadata([a, b])`, `grpc.GetMetadata(md, key)`, `grpc.SetMetadata(md, key, values)`, `grpc.AppendMetadata(md, key, values)` and `grpc.DeleteMetadata(md, key)`. Helpers normalize key case and preserve the order of values for each key. A server interceptor can flush accumulated headers with `stream.SendHeader(extra)` before sending a message. A second call returns an error.
 
-For a non-OK handler result, call `stream.context.SetDetails(status, [.(typeURL, serializedValue)])` and return that status. The client reads `ctx.details` as ordered protobuf Any type URLs and byte values after the RPC. The raw `google.rpc.Status` remains in `ctx.trailers` under `grpc-status-details-bin`. A conflicting code yields INTERNAL. Applications decode the individual Any values. Invalid UTF-8 in the error message drops structured details.
+For an error, call `ctx.SetDetails(status, [.(typeURL, serializedValue)])` and return `.Err(status)` from a unary handler or `status` from a streaming handler. Streaming handlers obtain `ctx` from `stream.Context()`. The client reads `ctx.details` as ordered protobuf Any type URLs and byte values after the RPC. The raw `google.rpc.Status` remains in `ctx.trailers` under `grpc-status-details-bin`. A conflicting code yields INTERNAL. Applications decode the individual Any values. Invalid UTF-8 in the error message drops structured details.
 
 ### protoc-gen-lin
 
@@ -210,7 +232,18 @@ protoc -Itests/proto --plugin=protoc-gen-lin=tools/protoc-gen-lin --lin_out=src/
 lin build tests/grpc_peer.lin -o grpcpeer
 ```
 
-This generates `Ping`, `Pong`, `Encode`, `Decode` and the typed `Echo_Say` client used by [the example](tests/grpc_peer.lin). Use standalone proto3 schemas with distinct, Lin-compatible message and field names. The plugin also generates a typed client and registration functions for each method. It handles proto3 numeric scalars, strings and bytes (both Lin String), bool, enums as I32, optional presence, repeated fields including packed numbers, nested messages and maps as lists of entry messages.
+This generates `Ping`, `Pong`, their codecs, the `EchoClient` and `EchoServer` traits, `NewEchoClient` and `RegisterEchoServer`. See the [typed client](tests/grpc_peer.lin). Use standalone proto3 schemas with distinct, Lin-compatible names. Supported fields include numeric scalars, strings and bytes (both Lin String), bool, enums as I32, optional presence, repeated fields including packed numbers, nested messages and maps as lists of entry messages.
+
+The [Transfer schema](tests/interop/rpc.proto) and [Lin client and server](tests/interop/peer.lin) demonstrate all four RPC shapes. Construct the client with `testpb.NewTransferClient(conn)` and register the implementation once with `testpb.RegisterTransferServer(server, service)`.
+
+| RPC | Client | Server implementation |
+| --- | --- | --- |
+| Unary | `client.Echo(ctx, req)` | `Echo(self, ctx, req)` returns `.Ok(reply)` or `.Err(status)` |
+| Server streaming | `client.Expand(ctx, req)`, then `Recv()` until EOF | `Expand(self, req, stream)` calls `Send(reply)` |
+| Client streaming | `client.Collect(ctx)`, then `Send(req)` and `CloseAndRecv()` | `Collect(self, stream)` reads with `Recv()` and finishes with `SendAndClose(reply)` |
+| Bidirectional | `client.Chat(ctx)` supports `Send(req)`, `CloseSend()` and `Recv()` | `Chat(self, stream)` can `Send(reply)` and `Recv()` independently |
+
+Streaming handlers return `grpc.OK()` or a failure status. Unimplemented methods default to `UNIMPLEMENTED` (12). Generated bindings handle method paths and serialization using the low-level `ClientConn.Invoke`, `ClientConn.Open` and `Server.Register` APIs.
 
 ### Interoperability checks
 

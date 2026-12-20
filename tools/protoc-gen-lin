@@ -264,62 +264,20 @@ def message(desc, names, full):
     )
 
 
-def bindings(service, names, prefix, describe):
-    out = [f"pub struct {service.name}Client {{ pub conn:grpc.ClientConn }}"]
-    methods = []
-    for m in service.method:
-        req, res = names[m.input_type], names[m.output_type]
-        path = f"/{prefix}{service.name}/{m.name}"
-        tag = service.name + m.name
-        if not m.client_streaming and not m.server_streaming:
-            out.append(
-                f"""pub fun {service.name}_{m.name}(host: String, port: I64, caFile: String, request: {req}) -> {res} ! String {{
-    let data = try grpc.Unary(host, port, caFile, "{path}", request.Encode())
-    {res}.Decode(data)
-}}"""
-            )
-            methods.append(
-                f"""    pub fun {m.name}(self,ctx:grpc.Context,request:{req}) -> {res} ! grpc.Status {{
-        let data = try self.conn.Invoke(ctx,"{path}",request.Encode())
-        match {res}.Decode(data) {{
-            .Ok(msg) => .Ok(msg)
-            .Err(e) => .Err(grpc.Error(13,e))
-        }}
-    }}"""
-            )
-        else:
-            arg = "" if m.client_streaming else f",request:{req}"
-            send = (
-                ""
-                if m.client_streaming
-                else """
-        if let .Err(e) = stream.Send(request.Encode()) { stream.Cancel(); return .Err(e) }
-        try stream.CloseSend()"""
-            )
-            methods.append(
-                f"""    pub fun {m.name}(self,ctx:grpc.Context{arg}) -> {tag}Client ! grpc.Status {{
-        let stream = try self.conn.Open(ctx,"{path}"){send}
-        .Ok({tag}Client{{stream:stream}})
-    }}"""
-            )
-        for server in [True, False]:
-            if not server and not m.client_streaming and not m.server_streaming:
-                continue
-            typ = tag + ("Server" if server else "Client")
-            incoming, outgoing = (req, res) if server else (res, req)
-            many = m.client_streaming if server else m.server_streaming
-            out.append(f"pub struct {typ} {{ pub stream:grpc.Stream }}\ndef {typ} {{")
-            if server or m.client_streaming:
-                out.append(
-                    f"    pub fun Send(self,msg:{outgoing}) -> Unit ! grpc.Status {{ self.stream.Send(msg.Encode()) }}"
-                )
-            if not server and m.client_streaming:
-                out.append(
-                    "    pub fun CloseSend(self) -> Unit ! grpc.Status { self.stream.CloseSend() }"
-                )
-            if many:
-                out.append(
-                    f"""    pub fun Recv(self) -> ?{incoming} ! grpc.Status {{
+def stream_type(typ, incoming, outgoing, send, recv, server):
+    out = [
+        f"pub struct {typ} {{ stream:grpc.Stream }}",
+        f"def {typ} {{",
+        "    pub fun Context(self) -> grpc.Context { self.stream.context }",
+    ]
+    if send or server:
+        method = "SendAndClose" if server and not send else "Send"
+        out.append(
+            f"    pub fun {method}(self,msg:{outgoing}) -> Unit ! grpc.Status {{ self.stream.Send(msg.Encode()) }}"
+        )
+    if recv:
+        out.append(
+            f"""    pub fun Recv(self) -> ?{incoming} ! grpc.Status {{
         let next = try self.stream.Recv()
         if let .Some(raw) = next {{
             match {incoming}.Decode(raw) {{
@@ -329,25 +287,110 @@ def bindings(service, names, prefix, describe):
         }}
         .Ok(.None)
     }}"""
-                )
-            else:
-                out.append(
-                    f"""    pub fun Recv(self) -> {incoming} ! grpc.Status {{
+        )
+    if not server and send:
+        if recv:
+            out.append(
+                "    pub fun CloseSend(self) -> Unit ! grpc.Status { self.stream.CloseSend() }"
+            )
+        else:
+            out.append(
+                f"""    pub fun CloseAndRecv(self) -> {incoming} ! grpc.Status {{
+        try self.stream.CloseSend()
         let raw = try self.stream.One()
         match {incoming}.Decode(raw) {{
             .Ok(msg) => .Ok(msg)
             .Err(e) => .Err(grpc.Error(13,e))
         }}
     }}"""
-                )
-            out.append("}")
-        out.append(
-            f"""pub fun Register{tag}(server:grpc.Server,handler:({tag}Server) -> grpc.Status) {{
-    {describe}
-    server.Register("{path}",(s:grpc.Stream) => handler({tag}Server{{stream:s}}))
-}}"""
+            )
+    out.append("}")
+    return "\n".join(out)
+
+
+def bindings(service, names, prefix, describe):
+    name = service.name
+    out = []
+    client = [f"pub trait {name}Client {{"]
+    methods = [f"def {name}ClientImpl: {name}Client {{"]
+    server = [f"pub trait {name}Server {{"]
+    register = [
+        f"pub fun Register{name}Server(server:grpc.Server,svc:dyn {name}Server) {{",
+        f"    {describe}",
+    ]
+    for m in service.method:
+        req, res = names[m.input_type], names[m.output_type]
+        path = f"/{prefix}{name}/{m.name}"
+        tag = f"{name}_{m.name}"
+        cs, ss = m.client_streaming, m.server_streaming
+        arg = "" if cs else f",request:{req}"
+        result = f"{tag}Client" if cs or ss else res
+        signature = (
+            f"fun {m.name}(self,ctx:grpc.Context{arg}) -> {result} ! grpc.Status"
         )
-    out.extend([f"def {service.name}Client {{", *methods, "}"])
+        client.append(f"    {signature}")
+        methods.append(f"    pub {signature} {{")
+        register.append(f'    server.Register("{path}",(s:grpc.Stream) => {{')
+        if not cs:
+            register.append(
+                f"""        let raw = match s.One() {{
+            .Ok(v) => v
+            .Err(e) => {{return e}}
+        }}
+        let request = match {req}.Decode(raw) {{
+            .Ok(v) => v
+            .Err(e) => {{return grpc.Error(13,e)}}
+        }}"""
+            )
+        missing = f'grpc.Error(12,"method {m.name} not implemented")'
+        if not cs and not ss:
+            methods.append(
+                f"""        let data = try self.conn.Invoke(ctx,"{path}",request.Encode())
+        match {res}.Decode(data) {{
+            .Ok(msg) => .Ok(msg)
+            .Err(e) => .Err(grpc.Error(13,e))
+        }}"""
+            )
+            server.append(f"    {signature} {{ .Err({missing}) }}")
+            register.append(
+                f"""        let reply = match svc.{m.name}(s.context,request) {{
+            .Ok(v) => v
+            .Err(e) => {{return e}}
+        }}
+        if let .Err(e) = s.Send(reply.Encode()) {{ return e }}
+        grpc.OK()"""
+            )
+        else:
+            out.append(stream_type(tag + "Client", res, req, cs, ss, False))
+            out.append(stream_type(tag + "Server", req, res, ss, cs, True))
+            methods.append(f'        let stream = try self.conn.Open(ctx,"{path}")')
+            if not cs:
+                methods.append(
+                    """        if let .Err(e) = stream.Send(request.Encode()) { stream.Cancel(); return .Err(e) }
+        try stream.CloseSend()"""
+                )
+            methods.append(f"        .Ok({result}{{stream:stream}})")
+            server.append(
+                f"    fun {m.name}(self{arg},stream:{tag}Server) -> grpc.Status {{ {missing} }}"
+            )
+            args = "" if cs else "request,"
+            register.append(f"        svc.{m.name}({args}{tag}Server{{stream:s}})")
+        methods.append("    }")
+        register.append("    })")
+    out.extend(
+        [
+            *client,
+            "}",
+            f"struct {name}ClientImpl {{ conn:grpc.ClientConn }}",
+            f"pub fun New{name}Client(conn:grpc.ClientConn) -> dyn {name}Client {{ {name}ClientImpl{{conn:conn}} }}",
+            *methods,
+            "}",
+            *server,
+            "}",
+            *register,
+            "}",
+        ]
+    )
     return "\n".join(out)
 
 

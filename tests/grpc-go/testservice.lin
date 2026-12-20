@@ -129,7 +129,8 @@ fun Matches(raw: String, want: officialpb.TestOrcaReport) -> Bool {
 	false
 }
 
-fun Orca(c: officialpb.TestServiceClient, perCall: Bool) -> Unit ! grpc.Status {
+fun Orca(conn: grpc.ClientConn, perCall: Bool) -> Unit ! grpc.Status {
+	let c = officialpb.NewTestServiceClient(conn)
 	let ctx = Ctx()
 	let fail = grpc.Error(13, "incorrect ORCA report")
 	if perCall {
@@ -143,7 +144,7 @@ fun Orca(c: officialpb.TestServiceClient, perCall: Bool) -> Unit ! grpc.Status {
 	}
 	var watch = grpc.Context.New()
 	watch.TimeoutMillis(30000)
-	let reports = try c.conn.Open(watch, "/xds.service.orca.v3.OpenRcaService/StreamCoreMetrics")
+	let reports = try conn.Open(watch, "/xds.service.orca.v3.OpenRcaService/StreamCoreMetrics")
 	defer {
 		reports.Cancel()
 	}
@@ -180,13 +181,14 @@ fun Orca(c: officialpb.TestServiceClient, perCall: Bool) -> Unit ! grpc.Status {
 	.Ok(.())
 }
 
-fun Run(c: officialpb.TestServiceClient, name: String) -> Unit ! grpc.Status {
+fun Run(conn: grpc.ClientConn, name: String) -> Unit ! grpc.Status {
+	let c = officialpb.NewTestServiceClient(conn)
 	var ctx = Ctx()
 	let fail = grpc.Error(13, "unexpected result for " + name)
 	let sizes: List[I32] = [27182, 8, 1828, 45904]
 	let replies: List[I32] = [31415, 9, 2653, 58979]
 	if name == "orca_per_rpc" || name == "orca_oob" {
-		return Orca(c, name == "orca_per_rpc")
+		return Orca(conn, name == "orca_per_rpc")
 	}
 	if name == "empty_unary" {
 		_ = try c.EmptyCall(ctx, officialpb.Empty{})
@@ -195,8 +197,8 @@ fun Run(c: officialpb.TestServiceClient, name: String) -> Unit ! grpc.Status {
 	if name == "large_unary" || name == "rpc_soak" || name == "channel_soak" {
 		var count = if name == "large_unary" { 1 } else { 10 }
 		for count > 0 {
-			let cc = if name == "channel_soak" { Connect() } else { c.conn }
-			let t = officialpb.TestServiceClient{ conn: cc }
+			let cc = if name == "channel_soak" { Connect() } else { conn }
+			let t = officialpb.NewTestServiceClient(cc)
 			let r = try t.UnaryCall(Ctx(), Req(271828, 314159))
 			try Verify(r.payload, 314159)
 			if name == "channel_soak" {
@@ -213,7 +215,7 @@ fun Run(c: officialpb.TestServiceClient, name: String) -> Unit ! grpc.Status {
 		return .Err(fail)
 	}
 	if name == "unimplemented_service" {
-		if let .Err(e) = c.conn.Invoke(ctx, "/grpc.testing.UnimplementedService/UnimplementedCall", "") {
+		if let .Err(e) = conn.Invoke(ctx, "/grpc.testing.UnimplementedService/UnimplementedCall", "") {
 			return Expect(e, 12)
 		}
 		return .Err(fail)
@@ -222,10 +224,7 @@ fun Run(c: officialpb.TestServiceClient, name: String) -> Unit ! grpc.Status {
 		let s = try c.StreamingInputCall(ctx)
 		if name == "cancel_after_begin" {
 			ctx.Cancel()
-			if let .Err(e) = s.CloseSend() {
-				return Expect(e, 1)
-			}
-			if let .Err(e) = s.Recv() {
+			if let .Err(e) = s.CloseAndRecv() {
 				return Expect(e, 1)
 			}
 			return .Err(fail)
@@ -233,8 +232,7 @@ fun Run(c: officialpb.TestServiceClient, name: String) -> Unit ! grpc.Status {
 		for n in sizes {
 			try s.Send(officialpb.StreamingInputCallRequest{ payload: .Some(Body(n)); expect_compressed: .None })
 		}
-		try s.CloseSend()
-		let r = try s.Recv()
+		let r = try s.CloseAndRecv()
 		if r.aggregated_payload_size != 74922 { return .Err(fail) }
 		return .Ok(.())
 	}
@@ -345,7 +343,7 @@ pub fun Main() -> I64 {
 	let cases = ["empty_unary", "large_unary", "client_streaming", "server_streaming", "ping_pong", "empty_stream", "timeout_on_sleeping_server", "cancel_after_begin", "cancel_after_first_response", "status_code_and_message", "special_status_message", "custom_metadata", "unimplemented_method", "unimplemented_service", "orca_per_rpc", "orca_oob", "rpc_soak", "channel_soak"]
 	for name in cases {
 		let cc = Connect()
-		let result = Run(officialpb.TestServiceClient{ conn: cc }, name)
+		let result = Run(cc, name)
 		cc.Close()
 		if let .Err(e) = result {
 			Println("FAIL " + name + " " + I64ToString(e.code) + " " + e.message)

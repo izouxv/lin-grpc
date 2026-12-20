@@ -1,7 +1,4 @@
-//! Unary gRPC over a verified HTTP/2 connection.
-import tls.http2
-import std.http
-
+//! Message framing for unary and streaming RPCs.
 fun Frame(message: String) -> String {
 	Envelope(message, false)
 }
@@ -16,33 +13,6 @@ fun Envelope(message: String, compressed: Bool) -> String {
 	}
 	buf.Append(message)
 	buf.Build()
-}
-
-fun Unframe(resp: http.Response) -> String ! String {
-	if resp.status != 200 { return .Err("grpc: HTTP " + I64ToString(resp.status)) }
-	let typ = resp.headers.GetOr("content-type", "")
-	if !IsGrpc(typ) { return .Err("grpc: unexpected content type") }
-	let status = resp.headers.GetOr("grpc-status", "")
-	if status == "" { return .Err("grpc: missing grpc-status") }
-	if status != "0" {
-		return .Err("grpc: status " + status + " " + DecodeMessage(resp.headers.GetOr("grpc-message", "")))
-	}
-	let data = resp.body
-	if data.Len() < 5 || data.ByteAt(0) != 0 {
-		return .Err("grpc: missing or compressed message")
-	}
-	let n = Size(data)
-	if n != data.Len() - 5 {
-		return .Err("grpc: expected exactly one complete message")
-	}
-	.Ok(data.Slice(5, data.Len()))
-}
-
-/// Call /package.Service/Method with an encoded protobuf message.
-pub fun Unary(host: String, port: I64, caFile: String, path: String, message: String) -> String ! String {
-	if message.Len() > 16777211 { return .Err("grpc: message too large") }
-	let result = try http2.Request(host, port, caFile, "POST", path, "application/grpc", Frame(message))
-	Unframe(result)
 }
 
 fun Size(data: String) -> I64 {
