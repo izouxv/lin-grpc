@@ -2,21 +2,21 @@
 
 **Experimental** · Lin 0.16.1 · OpenSSL 3 · nghttp2
 
-Use `import grpc` for clients and servers. The package depends on [lin-tls](https://github.com/izouxv/lin-tls) 0.1.1 for TLS and includes HTTP/2 and pure Lin gzip. Compatibility work targets grpc-go v1.86.0. See [test coverage](#verification-and-availability) for remaining gaps.
+Use `import grpc` for clients and servers. The package depends on [lin-tls](https://github.com/izouxv/lin-tls) 0.1.2 for TLS and includes HTTP/2 and pure Lin gzip. Compatibility work targets grpc-go v1.86.0. See [test coverage](#verification-and-availability) for remaining gaps.
 
 ## Installation
 
-**Before registry approval**, use the [copy-and-run Echo demo](#echo-server-and-client) or add both lines below under `[dependencies]` in your project's `lin.toml`. Lin 0.16.1 does not resolve transitive dependencies from Git checkouts. Run `lin fetch` and keep `lin.lock` to pin the resolved commits.
+**While 0.1.2 is in development**, the Git examples below use the existing main branch and TLS 0.1.1. To try that version, use the [copy-and-run Echo demo](#echo-server-and-client) or add both lines below under `[dependencies]` in your project's `lin.toml`. Lin 0.16.1 does not resolve transitive dependencies from Git checkouts. Run `lin fetch` and keep `lin.lock` to pin the resolved commits.
 
 ```toml
 grpc = { git = "https://github.com/izouxv/lin-grpc.git", branch = "main" }
 tls = { git = "https://github.com/izouxv/lin-tls.git", tag = "0.1.1" }
 ```
 
-**After [Lin Packages](https://github.com/linlang-dev/packages) lists both 0.1.1 releases**, use this single command in a fresh project instead. The registry resolves TLS automatically.
+**After [Lin Packages](https://github.com/linlang-dev/packages) lists both 0.1.2 releases**, use this single command in a fresh project instead. The registry resolves TLS automatically.
 
 ```sh
-lin add izouxv/lin-grpc --as grpc --version 0.1.1
+lin add izouxv/lin-grpc --as grpc --version 0.1.2
 ```
 
 Upgrading from 0.1.0? Remove the old `tls` alias for lin-grpc, change `import tls.grpc` to `import grpc`, change `import tls.http2` to `import grpc.http2` and regenerate bindings with the matching plugin.
@@ -140,16 +140,16 @@ On macOS and Linux the transport sets `MSG_NOSIGNAL` per write. [The send helper
 
 ### Verification and availability
 
-The [three-way RPC suite](tests/interop/run.py) exercises all four RPC shapes. The separate [TestService checks](#lin-client-against-grpctestingtestservice) use the 18 scenarios from grpc-go v1.86.0. The service-level bindings ran on macOS and cross-compiled for Linux ARM64 and Windows x64. Linux runtime results below predate this API change. Each reported runtime pass covers both TLS and h2c.
+The [three-way RPC suite](tests/interop/run.py) exercises all four RPC shapes. The separate [TestService checks](#lin-client-against-grpctestingtestservice) use the 18 scenarios from grpc-go v1.86.0. Version 0.1.2 uses [generated nghttp2 bindings](#regenerating-the-ffi). Tests ran on macOS and Linux ARM64. Linux x86_64 and Windows x64 were cross-compiled. Each reported runtime pass covers both TLS and h2c.
 
 | Platform | RPC suite | TestService scenarios |
 | --- | --- | --- |
 | macOS Apple Silicon | All three directions passed | 18/18 each for Lin → Go, Go → Lin and Lin → Lin |
-| Linux ARM64 container | Lin ↔ Go passed | 18/18 for Lin → Lin |
-| Linux x86_64 container | Lin ↔ Go passed | No recorded TestService result |
+| Linux ARM64 container | All three directions passed | Go → Lin 18/18. Intermittent Lin client failures on TLS and h2c. |
+| Linux x86_64 | Cross-compiled only for 0.1.2 | No recorded TestService result |
 | Windows x64 | Cross-compiled only | Native execution unverified |
 
-A separate macOS run verified TLS 1.3 and ALPN `h2` from Lin to Go and from Go to Lin. The Linux ARM64 reconnect issue above remains open.
+A separate macOS run verified TLS 1.3 and ALPN `h2` from Lin to Go and from Go to Lin. The Linux ARM64 reconnect issue above remains open. In separate Linux ARM64 TestService runs, the Lin client intermittently exceeded its deadline with both Go and Lin servers. A 0.1.1 control run also exceeded its deadline. The cause is unknown.
 
 **Upstream test coverage.** The [case inventory](tests/grpc-go/cases.tsv) tracks named tests separately from interoperability scenarios. Only fully ported cases count as equivalent passes. The first row is a subset of the second.
 
@@ -161,6 +161,28 @@ A separate macOS run verified TLS 1.3 and ALPN `h2` from Lin to Go and from Go t
 The 19 differences preserve the 64 KiB header budget and the explicit unary retry policy. For example, `TestInvokeLargeErr` expects a 1 MiB error message, which exceeds the header budget. See [how to run the ports](#grpc-go-v1860-test-ports) for the counting rules and test commands.
 
 There is no project-wide license file. The [license](tests/grpc-go/LICENSE) and [notice](tests/grpc-go/NOTICE.txt) under `tests/grpc-go` accompany the upstream test material.
+
+## Regenerating the FFI
+
+The generator reads `nghttp2/nghttp2.h` for 20 functions and the four [C record layouts](grpc/http2/records.lin). It preserves the names used by the transport. The data-source union and the callback address each occupy one pointer-sized slot. The first member of the frame union is the frame header. The callback implementations stay in Lin.
+
+Only maintainers changing the bindings need [bindgen 0.1.0](https://github.com/lin-community/bindgen/tree/0.1.0), Clang, Python 3.9+ and the development headers. Applications use the checked-in files. Bindgen's static mode emits private `@Extern` declarations here. The native libraries still load dynamically.
+
+The following commands reproduce the check on Apple Silicon with Lin 0.16.1, Apple Clang 21 and nghttp2 1.68.1. Run from the repository root with `LIN_HOME` set to the Lin installation. Header versions can affect the generated parameter names.
+
+```sh
+(
+set -e
+tmp=$(mktemp -d)
+git clone --depth 1 --branch 0.1.0 https://github.com/lin-community/bindgen.git "$tmp/bindgen"
+test "$(git -C "$tmp/bindgen" rev-parse HEAD)" = "197197e0c614f690eaff3c72eddf700e9966c540"
+export BINDGEN="$tmp/bindgen-cli"
+(cd "$tmp/bindgen" && lin build cmd/bindgen -o "$BINDGEN")
+python3 tools/generate_ffi.py --include "$(brew --prefix libnghttp2)/include" --check
+)
+```
+
+Remove `--check` to regenerate the macOS, Linux and Windows bindings together. Review the diff and rerun the interop tests before committing.
 
 ## Runtime dependencies
 

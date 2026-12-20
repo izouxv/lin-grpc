@@ -5,37 +5,6 @@ import std.ffi
 import std.strings
 import core.mem
 
-// nghttp2_frame is a union whose first member is nghttp2_frame_hd.
-@ReprC
-struct FrameHeader {
-	length: USize
-	streamId: I32
-	kind: U8
-	flags: U8
-	reserved: U8
-}
-
-@ReprC
-struct Setting {
-	id: I32
-	value: U32
-}
-
-@ReprC
-struct Header {
-	name: *U8
-	value: *U8
-	nameLen: USize
-	valueLen: USize
-	flags: U8
-}
-
-@ReprC
-struct Provider {
-	source: USize
-	read: USize
-}
-
 struct Exchange {
 	request: String
 	offset: I64
