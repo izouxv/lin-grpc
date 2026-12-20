@@ -2,17 +2,24 @@
 
 **Experimental** · Lin 0.16.1 · OpenSSL 3 · nghttp2
 
-This repository provides a gRPC client and server over HTTP/2. It includes the TLS implementation from [lin-tls](https://github.com/izouxv/lin-tls). Use this repository alone for `tls.grpc` and `tls.http2`. Compatibility work targets grpc-go v1.86.0. See [test coverage](#verification-and-availability) for the remaining gaps.
+Use `import grpc` for clients and servers. The package depends on [lin-tls](https://github.com/izouxv/lin-tls) 0.1.1 for TLS and includes HTTP/2 and pure Lin gzip. Compatibility work targets grpc-go v1.86.0. See [test coverage](#verification-and-availability) for remaining gaps.
 
 ## Installation
 
-Once [Lin Packages](https://github.com/linlang-dev/packages) lists `izouxv/lin-grpc`, run this in your project.
+**Before registry approval**, use the [copy-and-run Echo demo](#echo-server-and-client) or add both lines below under `[dependencies]` in your project's `lin.toml`. Lin 0.16.1 does not resolve transitive dependencies from Git checkouts. Run `lin fetch` and keep `lin.lock` to pin the resolved commits.
 
-```sh
-lin add izouxv/lin-grpc --as tls
+```toml
+grpc = { git = "https://github.com/izouxv/lin-grpc.git", branch = "main" }
+tls = { git = "https://github.com/izouxv/lin-tls.git", tag = "0.1.1" }
 ```
 
-Use the alias `tls` for `import tls.grpc`, `import tls.http2` and generated bindings. Do not add `lin-tls` alongside this package.
+**After [Lin Packages](https://github.com/linlang-dev/packages) lists both 0.1.1 releases**, use this single command in a fresh project instead. The registry resolves TLS automatically.
+
+```sh
+lin add izouxv/lin-grpc --as grpc --version 0.1.1
+```
+
+Upgrading from 0.1.0? Remove the old `tls` alias for lin-grpc, change `import tls.grpc` to `import grpc`, change `import tls.http2` to `import grpc.http2` and regenerate bindings with the matching plugin.
 
 ## Supported features
 
@@ -23,11 +30,34 @@ Use the alias `tls` for `import tls.grpc`, `import tls.http2` and generated bind
 
 ## Echo server and client
 
-Install the [runtime dependencies](#runtime-dependencies), `protoc` and the Python 3 package `protobuf`. Save these files in the repository root. The demo uses h2c on loopback, so it needs no certificates.
+Use Lin 0.16.1, Git, `protoc`, Python 3 with `protobuf` and the [runtime libraries](#runtime-dependencies). On macOS with Homebrew, install the prerequisites in your shell with these commands.
 
-**Service definition** · `echo.proto`
+```sh
+brew install openssl@3 libnghttp2 protobuf
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install protobuf
+```
 
-```proto
+Paste the following block into a POSIX shell in a directory without a `lin-grpc-demo` subdirectory. It generates both bindings, starts an h2c server on loopback port 50051, prints `hello` from the client and stops the server. No certificates are needed for this demo.
+
+```sh
+(
+set -e
+mkdir lin-grpc-demo
+cd lin-grpc-demo
+cat > lin.toml <<'TOML'
+[package]
+name = "demo"
+version = "0.1.0"
+entry = "client.lin"
+
+[dependencies]
+grpc = { git = "https://github.com/izouxv/lin-grpc.git", branch = "main" }
+tls = { git = "https://github.com/izouxv/lin-tls.git", tag = "0.1.1" }
+TOML
+lin fetch
+cat > echo.proto <<'PROTO'
 syntax = "proto3";
 package demo;
 
@@ -36,21 +66,13 @@ message Message { string text = 1; }
 service Echo {
   rpc Say(Message) returns (Message);
 }
-```
-
-Generate the Lin client and server interfaces together.
-
-```sh
-mkdir -p tls/pb
-protoc -I. --plugin=protoc-gen-lin=tools/protoc-gen-lin --lin_out=tls/pb echo.proto
-```
-
-**Server** · `server.lin`
-
-```lin
+PROTO
+mkdir pb
+protoc -I. --plugin=protoc-gen-lin=.lin/deps/grpc/tools/protoc-gen-lin --lin_out=pb echo.proto
+cat > server.lin <<'LIN'
 import std.net
-import tls.grpc
-import tls.pb
+import grpc
+import pb
 
 struct Service {}
 
@@ -72,13 +94,10 @@ pub fun Main() {
         .Err(e) => Println(e)
     }
 }
-```
-
-**Client** · `client.lin`
-
-```lin
-import tls.grpc
-import tls.pb
+LIN
+cat > client.lin <<'LIN'
+import grpc
+import pb
 
 pub fun Main() {
     var conn = grpc.ClientConn.New("127.0.0.1", 50051, "")
@@ -90,9 +109,19 @@ pub fun Main() {
         .Err(e) => Println(e.message)
     }
 }
+LIN
+lin build server.lin -o server
+lin build client.lin -o client
+./server &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+sleep 1
+kill -0 "$pid"
+./client
+)
 ```
 
-Run `lin run server.lin` in one terminal. Once it starts listening, run `lin run client.lin` in another. The client prints `hello`. Press Ctrl+C in the server terminal to stop it.
+To run the two programs separately, run `cd lin-grpc-demo && ./server` in one terminal and `cd lin-grpc-demo && ./client` in another.
 
 ## Current limitations
 
@@ -107,7 +136,7 @@ Run `lin run server.lin` in one terminal. Once it starts listening, run `lin run
 - **Keepalive.** Each peer enables PING independently. Keepalive is off by default. The client does not increase the PING interval after a `too_many_pings` GOAWAY. Server connection age has no random jitter. See [timer settings](#connection-state-and-keepalive) before enabling idle PINGs.
 - **Code generation.** [protoc-gen-lin](tools/protoc-gen-lin) accepts self-contained proto3 schemas. It rejects imports, explicit `oneof` groups and extensions. Maps become lists of entry messages and enums become `I32` values. Unknown fields are discarded on decode, so decoding and re-encoding can lose data from newer schemas.
 
-On macOS and Linux the transport sets `MSG_NOSIGNAL` per write. [The send helper](tls/send.lin) uses Lin 0.16.1 TCP field offsets and netpoll functions. Recheck these when upgrading Lin. Windows uses the standard TCP sender.
+On macOS and Linux the transport sets `MSG_NOSIGNAL` per write. [The send helper](https://github.com/izouxv/lin-tls/blob/0.1.1/tls/send.lin) uses Lin 0.16.1 TCP field offsets and netpoll functions. Recheck these when upgrading Lin. Windows uses the standard TCP sender.
 
 ### Verification and availability
 
@@ -141,42 +170,11 @@ There is no project-wide license file. The [license](tests/grpc-go/LICENSE) and 
 | Linux x86_64 or ARM64 (glibc) | `libssl.so.3` and `libcrypto.so.3` |
 | Windows x64 | `libssl-3-x64.dll` and `libcrypto-3-x64.dll` from the same distribution beside the executable |
 
-## TLS stream usage
-
-```lin
-import tls
-
-fun Fetch() -> String ! String {
-    let conn = try tls.Connect("example.com", 443, "", ["http/1.1"])
-    defer { conn.Close() }
-    _ = try conn.Write("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
-    // Return just the first chunk.
-    conn.Read(4096)
-}
-```
-
-- `tls.Connect(host, port, caFile, alpn)` verifies the certificate chain and DNS name or IPv4 address. DNS names also send SNI. Supply a PEM CA file or use `""` for OpenSSL's default trust paths. These can differ from the OS trust store.
-- `tls.Accept(tcp, certFile, keyFile, alpn)` takes ownership of an accepted TCP stream even on failure. Supply a PEM certificate chain and matching unencrypted PEM key. Do not reuse or close the original TCP stream.
-- Both return `tls.Stream ! String`. Pass an empty list to disable ALPN. If both sides offer protocols, the server selects its first match or rejects the handshake. `NegotiatedProtocol()` returns the selected name or `""`.
-- Serialize operations on each stream. `Write(data)` sends the complete binary string or reports an error. `Read(max)` returns up to 16 KiB per call. With positive `max`, an empty result means TLS close_notify. Abrupt TCP EOF is an error.
-- Always call `Close()`. It attempts close_notify and releases the connection. Copies share the same state.
-
-## Tests
-
-Run from the project root with Lin and Python 3. Use an isolated test certificate valid for IP 127.0.0.1, invalid for localhost, and untrusted by default. The certificate file doubles as the test trust anchor. Keep the key outside the repository.
-
-```sh
-lin check . --deny-warnings
-lin test . --no-cache
-lin build tests/peer.lin -o peer
-python3 tests/interop.py ./peer /path/to/test-cert.pem /path/to/test-key.pem
-```
-
-On Windows use `peer.exe` and pass its path to Python. The loopback tests check both roles and versions, binary data spanning records, ALPN, SNI, trust errors, identity mismatch and shutdown.
+For low-level TLS streams and verification examples, see [lin-tls](https://github.com/izouxv/lin-tls/tree/0.1.1).
 
 ## HTTP/2 and gRPC
 
-Import `tls.http2` or `tls.grpc` when needed. These modules also require nghttp2. Install `libnghttp2` with Homebrew on Apple Silicon, `libnghttp2.so.14` on Linux or `libnghttp2-14.dll` on Windows x64.
+Import `grpc.http2` or `grpc` when needed. These modules also require nghttp2. Install `libnghttp2` with Homebrew on Apple Silicon, `libnghttp2.so.14` on Linux or `libnghttp2-14.dll` on Windows x64.
 
 - `http2.Request(host, port, caFile, method, path, contentType, body)` returns `std.http.Response ! String`. It opens one verified h2 connection per GET or POST. Headers and trailers share a lowercase last-value map. Responses are buffered with limits of 64 KiB of header list size and 16 MiB of body.
 
@@ -185,8 +183,8 @@ Import `tls.http2` or `tls.grpc` when needed. These modules also require nghttp2
 Use the bindings generated in the [Echo demo](#echo-server-and-client). By default, both roles require TLS with ALPN `h2`, and the client verifies the server. Set `plain = true` explicitly on each role for cleartext prior-knowledge h2c.
 
 ```lin
-import tls.grpc
-import tls.pb
+import grpc
+import pb
 
 pub fun Echo(client: dyn pb.EchoClient, text: String) -> pb.Message ! grpc.Status {
     var ctx = grpc.Context.New()
@@ -202,7 +200,7 @@ pub fun Echo(client: dyn pb.EchoClient, text: String) -> pb.Message ! grpc.Statu
 - Each stream supports one reader and one writer concurrently. `Recv()` returns `.Ok(.None)` for clean completion. An empty message is still a value. Drain the response or call `ctx.Cancel()`.
 - Create `grpc.Server.New(certFile, keyFile)`, register each service and configure interceptors before calling `Serve(listener)`. Serve owns the TCP listener. Set headers before the first send. Server interceptors receive the stream and next handler. Call `GracefulStop()` outside a handler to stop accepting and drain active streams.
 - Call `EnableHealth()` after registration to serve Check, List and Watch. `SetServing(name, bool)` updates a service. `EnableReflection()` enables v1 and v1alpha service listing and lookup by filename or generated symbol. File descriptors are supplied by generated registration functions.
-- Both peers accept gzip. Set `ctx.compress = true` to compress requests. The server uses gzip for replies when the client sends `grpc-encoding: gzip` and advertises gzip support. Each message has an independent compression history. The two codec files under `tls/grpc/gzip` are identical to the original pure Lin package `lin-gzip` at commit `9f62a4b`. No zlib or Go runtime is needed.
+- Both peers accept gzip. Set `ctx.compress = true` to compress requests. The server uses gzip for replies when the client sends `grpc-encoding: gzip` and advertises gzip support. Each message has an independent compression history. The two codec files under `grpc/gzip` are identical to the original pure Lin package `lin-gzip` at commit `9f62a4b`. No zlib or Go runtime is needed.
 - For optional ORCA v3 server reporting, set the per-RPC trailer with `grpc.SetMetadata(ctx.trailers, "endpoint-load-metrics-bin", [report])` in a unary handler. Register `server.EnableORCA(() => current.Get())` before serving to publish out-of-band reports. Both take serialized `OrcaLoadReport` bytes. The provider must be concurrency-safe and return promptly. Subscribers receive a report immediately, then at their requested interval with a one-second minimum. Both features are opt-in and leave client balancing unchanged.
 
 See [the three-way example](tests/interop/peer.lin) for generated unary, client streaming, server streaming and bidirectional RPCs.
@@ -234,11 +232,11 @@ For an error, call `ctx.SetDetails(status, [.(typeURL, serializedValue)])` and r
 
 ### protoc-gen-lin
 
-The plugin consumes a standard CodeGeneratorRequest. It needs Python 3 and the Python `protobuf` package on the build host. With `protoc-gen-lin` on PATH, omit the explicit `--plugin` flag. Use a fresh output directory for each Lin module, passing its schemas together in one invocation.
+The commands below run from the lin-grpc repository root. In an application, use the plugin path from the Echo demo. The plugin consumes a standard CodeGeneratorRequest. It needs Python 3 and the Python `protobuf` package on the build host. With `protoc-gen-lin` on PATH, omit the explicit `--plugin` flag. Use a fresh output directory for each Lin module, passing its schemas together in one invocation.
 
 ```sh
-mkdir -p tls/testpb
-protoc -Itests/proto --plugin=protoc-gen-lin=tools/protoc-gen-lin --lin_out=tls/testpb echo.proto
+mkdir -p testpb
+protoc -Itests/proto --plugin=protoc-gen-lin=tools/protoc-gen-lin --lin_out=testpb echo.proto
 lin build tests/grpc_peer.lin -o grpcpeer
 ```
 
@@ -257,10 +255,10 @@ Streaming handlers return `grpc.OK()` or a failure status. Unimplemented methods
 
 ### Interoperability checks
 
-With the same test certificate and key as above, Node.js, and Python packages `grpcio` and `grpcio-tools`, run the following after generation.
+With a test certificate valid for 127.0.0.1 and its key, Node.js, and Python packages `grpcio` and `grpcio-tools`, run the following after generation.
 
 ```sh
-lin test tls/grpc --no-cache
+lin test . --no-cache
 lin build tests/http2_peer.lin -o h2peer
 node tests/http2.mjs ./h2peer /path/to/test-cert.pem /path/to/test-key.pem
 mkdir -p .lin/py
@@ -285,11 +283,11 @@ python3 tests/grpc-go/run.py --source /path/to/grpc-go
 
 [The Echo test](tests/interop/echo.lin) starts a Lin server on an ephemeral loopback port and calls it with the generated Lin client over TLS and h2c. Each run checks empty and binary messages, gzip and a final uncompressed call on the same client. No Go peer is required.
 
-Generate the bindings in a fresh `tls/testpb` directory or reuse the bindings from the grpc-go check below. Use a trusted test certificate valid for 127.0.0.1 and its matching key.
+Generate the bindings in a fresh `testpb` directory or reuse the bindings from the grpc-go check below. Use a trusted test certificate valid for 127.0.0.1 and its matching key.
 
 ```sh
-mkdir -p tls/testpb .lin
-protoc -Itests/interop --plugin=protoc-gen-lin=tools/protoc-gen-lin --lin_out=tls/testpb rpc.proto
+mkdir -p testpb .lin
+protoc -Itests/interop --plugin=protoc-gen-lin=tools/protoc-gen-lin --lin_out=testpb rpc.proto
 lin build tests/interop/echo.lin -o .lin/lin-echo
 CERT=/path/to/test-cert.pem KEY=/path/to/test-key.pem .lin/lin-echo
 ```
@@ -298,11 +296,11 @@ CERT=/path/to/test-cert.pem KEY=/path/to/test-key.pem .lin/lin-echo
 
 The runner covers Lin to Go, Go to Lin and Lin to Lin under TLS and h2c. It checks client streaming, server streaming and bidirectional streaming, including server-first messages, concurrent reads and writes, half-close and EOF. The Lin to Go run also replaces the server during an active stream with RPC retries disabled.
 
-Use Go 1.26 or later, protoc, protoc-gen-go and protoc-gen-go-grpc for the test peer. Generate all the Lin test schemas in a single invocation in a fresh `tls/testpb` directory. Set `CERT` and `KEY` to paths of a test certificate valid for 127.0.0.1 and its matching key.
+Use Go 1.26 or later, protoc, protoc-gen-go and protoc-gen-go-grpc for the test peer. Generate all the Lin test schemas in a single invocation in a fresh `testpb` directory. Set `CERT` and `KEY` to paths of a test certificate valid for 127.0.0.1 and its matching key.
 
 ```sh
-mkdir -p tls/testpb .lin/py
-protoc -Itests/interop -Itests/proto --plugin=protoc-gen-lin=tools/protoc-gen-lin --lin_out=tls/testpb rpc.proto fields.proto echo.proto
+mkdir -p testpb .lin/py
+protoc -Itests/interop -Itests/proto --plugin=protoc-gen-lin=tools/protoc-gen-lin --lin_out=testpb rpc.proto fields.proto echo.proto
 lin build tests/interop/peer.lin -o .lin/rpcpeer
 (cd tests/interop && protoc --go_out=. --go_opt=module=example.org/interop --go-grpc_out=. --go-grpc_opt=module=example.org/interop rpc.proto && go build -o ../../.lin/gopeer .)
 python3 tests/interop/run.py .lin/rpcpeer .lin/gopeer "$CERT" "$KEY"
@@ -316,9 +314,9 @@ PYTHONPATH=.lin/py python3 tests/interop/fields.py .lin/fields
 The [official test runner](tests/interop/official.py) runs the 18 cases in grpc-go v1.86.0's `interop_test.sh`, including both ORCA cases, against a single Lin TestService process per transport. It fails if the process exits during the run. The descriptor helper flattens the upstream TestService schemas for the Lin generator. The extra Go module dependencies stay in the build directory.
 
 ```sh
-mkdir -p .lin tls/officialpb
+mkdir -p .lin officialpb
 (cd tests/interop && go run ./descriptor) > .lin/interop.desc
-protoc -Itests/interop --descriptor_set_in=.lin/interop.desc --plugin=protoc-gen-lin=tools/protoc-gen-lin --lin_out=tls/officialpb interop.proto orca.proto
+protoc -Itests/interop --descriptor_set_in=.lin/interop.desc --plugin=protoc-gen-lin=tools/protoc-gen-lin --lin_out=officialpb interop.proto orca.proto
 lin build tests/interop/official.lin -o .lin/official
 cp tests/interop/go.mod .lin/official.mod
 cp tests/interop/go.sum .lin/official.sum
@@ -331,7 +329,7 @@ python3 tests/interop/official.py .lin/official .lin/go-client "$grpc_dir" "$CER
 
 [The Lin client](tests/grpc-go/testservice.lin) implements all 18 case names from grpc-go v1.86.0's interop script. It uses generated bindings and checks the payloads, status, metadata and stream endings itself. The ORCA cases inspect the trailer and the reporting stream directly. They do not change routing or test a load balancer. The two short soak checks each issue ten RPCs. These interoperability checks are separate from the named Go test inventory.
 
-Generate `tls/officialpb` as above. Start the Lin or Go TestService on loopback with ORCA enabled. For the Lin peer, run `CERT="$CERT" KEY="$KEY" .lin/official` in another terminal and use its printed port. Set `PORT` to that port before running the client.
+Generate `officialpb` as above. Start the Lin or Go TestService on loopback with ORCA enabled. For the Lin peer, run `CERT="$CERT" KEY="$KEY" .lin/official` in another terminal and use its printed port. Set `PORT` to that port before running the client.
 
 ```sh
 lin build tests/grpc-go/testservice.lin --opt speed -o .lin/testservice

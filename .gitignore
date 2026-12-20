@@ -1,7 +1,7 @@
 .lin/
 .DS_Store
 graphify-out/
-/tls/testpb/
+/testpb/
 __pycache__/
 /tests/interop/pb/
-/tls/officialpb/
+/officialpb/

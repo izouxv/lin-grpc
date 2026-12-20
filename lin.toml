@@ -1,4 +1,7 @@
 [package]
 name = "lin-grpc"
-version = "0.1.0"
-entry = "tls"
+version = "0.1.1"
+entry = "grpc"
+
+[dependencies]
+tls = { pkg = "izouxv/lin-tls", version = "0.1.1" }

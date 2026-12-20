@@ -1,4 +1,4 @@
-import tls.testpb
+import testpb
 import std.encoding
 import std.os
 

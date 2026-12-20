@@ -1,5 +1,5 @@
-import tls.grpc
-import tls.testpb
+import grpc
+import testpb
 import std.os
 import std.time
 import std.strings

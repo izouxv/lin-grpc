@@ -1,7 +1,7 @@
 // Adapted from grpc-go v1.86.0 interop/test_utils.go. Copyright gRPC authors.
 // Apache-2.0. See LICENSE and NOTICE.txt in this directory.
-import tls.grpc
-import tls.officialpb
+import grpc
+import officialpb
 import std.os
 import std.strings
 

@@ -1,5 +1,5 @@
-import tls.grpc
-import tls.officialpb
+import grpc
+import officialpb
 import std.os
 import std.strings
 import std.net

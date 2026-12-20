@@ -3,7 +3,7 @@
 import std.testing
 import std.time
 import std.strings
-import tls.grpc.gzip
+import grpc.gzip
 
 // Adapted to Lin from grpc-go v1.86.0 tests. Copyright gRPC authors.
 // Apache-2.0. See tests/grpc-go/{LICENSE,NOTICE.txt,cases.tsv}.

@@ -3,7 +3,7 @@
 import std.testing
 import std.strings
 import std.time
-import tls.grpc.gzip
+import grpc.gzip
 
 @Test
 fun TestMessageBoundaries(t: ^testing.Test) {

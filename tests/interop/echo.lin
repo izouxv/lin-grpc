@@ -1,6 +1,6 @@
 // Real loopback RPCs between the generated Lin client and Lin server.
-import tls.grpc
-import tls.testpb
+import grpc
+import testpb
 import std.net
 import std.os
 import std.strings

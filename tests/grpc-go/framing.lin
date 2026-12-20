@@ -5,9 +5,9 @@
 import std.net
 import std.os
 import std.strings
-import tls.grpc
-import tls.http2
-import tls.grpc.gzip
+import grpc
+import grpc.http2
+import grpc.gzip
 
 fun Bytes(values: List[I64]) -> String {
 	let b = StringBuilder.New()

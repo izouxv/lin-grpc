@@ -416,7 +416,7 @@ def generate(file):
         collect(desc, "." + prefix, "")
     types = {f.type for m in messages.values() for f in m.field}
     if file.service:
-        parts.append("import tls.grpc")
+        parts.append("import grpc")
     if F.TYPE_STRING in types:
         parts.append("import std.strings")
     if types & {F.TYPE_FLOAT, F.TYPE_DOUBLE}:

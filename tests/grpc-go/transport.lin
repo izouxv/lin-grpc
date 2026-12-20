@@ -5,7 +5,7 @@ import std.os
 import std.strings
 import std.time
 import tls
-import tls.grpc
+import grpc
 
 fun Check(ok: Bool, label: String) -> Unit ! String {
 	if !ok { return .Err(label) }

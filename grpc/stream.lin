@@ -1,6 +1,6 @@
 //! A context belongs to one RPC. One sender and one receiver may run concurrently.
-import tls.http2
-import tls.grpc.gzip
+import grpc.http2
+import grpc.gzip
 import std.time
 import std.strings
 import std.encoding
