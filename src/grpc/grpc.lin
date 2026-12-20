@@ -21,13 +21,11 @@ fun Envelope(message: String, compressed: Bool) -> String {
 fun Unframe(resp: http.Response) -> String ! String {
 	if resp.status != 200 { return .Err("grpc: HTTP " + I64ToString(resp.status)) }
 	let typ = resp.headers.GetOr("content-type", "")
-	if typ != "application/grpc" && typ != "application/grpc+proto" {
-		return .Err("grpc: unexpected content type")
-	}
+	if !IsGrpc(typ) { return .Err("grpc: unexpected content type") }
 	let status = resp.headers.GetOr("grpc-status", "")
 	if status == "" { return .Err("grpc: missing grpc-status") }
 	if status != "0" {
-		return .Err("grpc: status " + status + " " + resp.headers.GetOr("grpc-message", ""))
+		return .Err("grpc: status " + status + " " + DecodeMessage(resp.headers.GetOr("grpc-message", "")))
 	}
 	let data = resp.body
 	if data.Len() < 5 || data.ByteAt(0) != 0 {

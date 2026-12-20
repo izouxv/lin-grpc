@@ -1,0 +1,357 @@
+// Adapted from grpc-go v1.86.0 interop/test_utils.go. Copyright gRPC authors.
+// Apache-2.0. See LICENSE and NOTICE.txt in this directory.
+import tls.grpc
+import tls.officialpb
+import std.os
+import std.strings
+
+fun Body(size: I32) -> officialpb.Payload {
+	let b = StringBuilder.New()
+	b.AppendByte(0)
+	officialpb.Payload{ type: 0; body: b.Build().Repeat(size as I64) }
+}
+
+fun Req(n: I32, m: I32) -> officialpb.SimpleRequest {
+	officialpb.SimpleRequest{
+		response_type: 0
+		response_size: m
+		payload: if n > 0 { .Some(Body(n)) } else { .None }
+		fill_username: false
+		fill_oauth_scope: false
+		response_compressed: .None
+		response_status: .None
+		expect_compressed: .None
+		fill_server_id: false
+		fill_grpclb_route_type: false
+		orca_per_query_report: .None
+	}
+}
+
+fun Out(n: I32, m: I32) -> officialpb.StreamingOutputCallRequest {
+	let r = officialpb.StreamingOutputCallRequest{
+		response_type: 0
+		response_parameters: []
+		payload: if n > 0 { .Some(Body(n)) } else { .None }
+		response_status: .None
+		orca_oob_report: .None
+	}
+	if m > 0 {
+		r.response_parameters.Push(Param(m))
+	}
+	r
+}
+
+fun Param(m: I32) -> officialpb.ResponseParameters {
+	officialpb.ResponseParameters{
+		size: m
+		interval_us: 0
+		compressed: .None
+		fill_peer_socket_address: .None
+	}
+}
+
+fun Verify(p: ?officialpb.Payload, n: I32) -> Unit ! grpc.Status {
+	if let .Some(x) = p {
+		if x.type == 0 && x.body == Body(n).body { return .Ok(.()) }
+	}
+	.Err(grpc.Error(13, "payload"))
+}
+
+fun Expect(e: grpc.Status, n: I64) -> Unit ! grpc.Status {
+	if e.code == n { return .Ok(.()) }
+	.Err(e)
+}
+
+fun Ctx() -> grpc.Context {
+	var x = grpc.Context.New()
+	x.TimeoutMillis(5000)
+	x
+}
+
+fun Bin() -> String {
+	let b = StringBuilder.New()
+	b.AppendByte(10)
+	b.AppendByte(11)
+	b.Build().Repeat(3)
+}
+
+fun Meta() -> grpc.Context {
+	let ctx = Ctx()
+	ctx.metadata.Push(.("x-grpc-test-echo-initial", "test_initial_metadata_value"))
+	ctx.metadata.Push(.("x-grpc-test-echo-trailing-bin", Bin()))
+	ctx
+}
+
+fun VerifyMeta(ctx: grpc.Context) -> Unit ! grpc.Status {
+	var a = false
+	var b = false
+	for v in ctx.headers {
+		if v.0 == "x-grpc-test-echo-initial" && v.1 == "test_initial_metadata_value" {
+			a = true
+		}
+	}
+	for v in ctx.trailers {
+		if v.0 == "x-grpc-test-echo-trailing-bin" && v.1 == Bin() {
+			b = true
+		}
+	}
+	if a && b { return .Ok(.()) }
+	.Err(grpc.Error(13, "metadata"))
+}
+
+fun Connect() -> grpc.ClientConn {
+	var cc = grpc.ClientConn.New("127.0.0.1", I64.Parse(os.Env("PORT")) ?? 0, os.Env("CA"))
+	cc.plain = os.Env("CA") == ""
+	cc
+}
+
+fun Metrics(second: Bool, perCall: Bool) -> officialpb.TestOrcaReport {
+	let sample = officialpb.TestOrcaReport{
+		cpu_utilization: if second { 0.29309 } else { 0.8210 }
+		memory_utilization: if second { 0.2 } else { 0.5847 }
+		request_cost: []
+		utilization: [officialpb.TestOrcaReport_UtilizationEntry{ key: "util"; value: if second { 0.2039 } else { 0.30499 } }]
+	}
+	if perCall {
+		sample.request_cost.Push(officialpb.TestOrcaReport_RequestCostEntry{ key: "cost"; value: 3456.32 })
+	}
+	sample
+}
+
+fun Matches(raw: String, want: officialpb.TestOrcaReport) -> Bool {
+	if let .Ok(got) = officialpb.OrcaLoadReport.Decode(raw) {
+		if got.cpu_utilization != want.cpu_utilization || got.mem_utilization != want.memory_utilization || got.utilization.Len() != 1 || got.utilization[0].key != "util" || got.utilization[0].value != want.utilization[0].value {
+			return false
+		}
+		if got.request_cost.Len() != want.request_cost.Len() { return false }
+		return got.request_cost.Len() == 0 || got.request_cost[0].key == "cost" && got.request_cost[0].value == 3456.32
+	}
+	false
+}
+
+fun Orca(c: officialpb.TestServiceClient, perCall: Bool) -> Unit ! grpc.Status {
+	let ctx = Ctx()
+	let fail = grpc.Error(13, "incorrect ORCA report")
+	if perCall {
+		var req = Req(0, 0)
+		let sample = Metrics(false, true)
+		req.orca_per_query_report = .Some(sample)
+		_ = try c.UnaryCall(ctx, req)
+		let reports = grpc.GetMetadata(ctx.trailers, "endpoint-load-metrics-bin")
+		if reports.Len() != 1 || !Matches(reports[0], sample) { return .Err(fail) }
+		return .Ok(.())
+	}
+	var watch = grpc.Context.New()
+	watch.TimeoutMillis(30000)
+	let reports = try c.conn.Open(watch, "/xds.service.orca.v3.OpenRcaService/StreamCoreMetrics")
+	defer {
+		reports.Cancel()
+	}
+	// OrcaLoadReportRequest.report_interval = Duration{seconds: 1}.
+	let request = StringBuilder.New()
+	for b in [10, 2, 8, 1] {
+		request.AppendByte(b as U8)
+	}
+	try reports.Send(request.Build())
+	try reports.CloseSend()
+	let stream = try c.FullDuplexCall(watch)
+	for second in [false, true] {
+		let sample = Metrics(second, false)
+		var req = Out(0, 1)
+		req.orca_oob_report = .Some(sample)
+		try stream.Send(req)
+		if let .Some(msg) = try stream.Recv() {
+			try Verify(msg.payload, 1)
+		} else {
+			return .Err(fail)
+		}
+		for {
+			if let .Some(raw) = try reports.Recv() {
+				if Matches(raw, sample) { break }
+			} else {
+				return .Err(fail)
+			}
+		}
+	}
+	try stream.CloseSend()
+	if let .Some(_) = try stream.Recv() {
+		return .Err(fail)
+	}
+	.Ok(.())
+}
+
+fun Run(c: officialpb.TestServiceClient, name: String) -> Unit ! grpc.Status {
+	var ctx = Ctx()
+	let fail = grpc.Error(13, "unexpected result for " + name)
+	let sizes: List[I32] = [27182, 8, 1828, 45904]
+	let replies: List[I32] = [31415, 9, 2653, 58979]
+	if name == "orca_per_rpc" || name == "orca_oob" {
+		return Orca(c, name == "orca_per_rpc")
+	}
+	if name == "empty_unary" {
+		_ = try c.EmptyCall(ctx, officialpb.Empty{})
+		return .Ok(.())
+	}
+	if name == "large_unary" || name == "rpc_soak" || name == "channel_soak" {
+		var count = if name == "large_unary" { 1 } else { 10 }
+		for count > 0 {
+			let cc = if name == "channel_soak" { Connect() } else { c.conn }
+			let t = officialpb.TestServiceClient{ conn: cc }
+			let r = try t.UnaryCall(Ctx(), Req(271828, 314159))
+			try Verify(r.payload, 314159)
+			if name == "channel_soak" {
+				cc.Close()
+			}
+			count -= 1
+		}
+		return .Ok(.())
+	}
+	if name == "unimplemented_method" {
+		if let .Err(e) = c.UnimplementedCall(ctx, officialpb.Empty{}) {
+			return Expect(e, 12)
+		}
+		return .Err(fail)
+	}
+	if name == "unimplemented_service" {
+		if let .Err(e) = c.conn.Invoke(ctx, "/grpc.testing.UnimplementedService/UnimplementedCall", "") {
+			return Expect(e, 12)
+		}
+		return .Err(fail)
+	}
+	if name == "client_streaming" || name == "cancel_after_begin" {
+		let s = try c.StreamingInputCall(ctx)
+		if name == "cancel_after_begin" {
+			ctx.Cancel()
+			if let .Err(e) = s.CloseSend() {
+				return Expect(e, 1)
+			}
+			if let .Err(e) = s.Recv() {
+				return Expect(e, 1)
+			}
+			return .Err(fail)
+		}
+		for n in sizes {
+			try s.Send(officialpb.StreamingInputCallRequest{ payload: .Some(Body(n)); expect_compressed: .None })
+		}
+		try s.CloseSend()
+		let r = try s.Recv()
+		if r.aggregated_payload_size != 74922 { return .Err(fail) }
+		return .Ok(.())
+	}
+	if name == "server_streaming" {
+		let q = Out(0, 0)
+		for n in replies {
+			q.response_parameters.Push(Param(n))
+		}
+		let s = try c.StreamingOutputCall(ctx, q)
+		for n in replies {
+			let v = try s.Recv()
+			if let .Some(r) = v {
+				try Verify(r.payload, n)
+			} else {
+				return .Err(fail)
+			}
+		}
+		let end = try s.Recv()
+		if let .Some(_) = end {
+			return .Err(fail)
+		}
+		return .Ok(.())
+	}
+	if name == "status_code_and_message" || name == "special_status_message" {
+		let msg = if name == "special_status_message" { "\t\ntest with whitespace\r\nand Unicode BMP ☺ and non-BMP 😈\t\n" } else { "test status message" }
+		var q = Req(0, 0)
+		q.response_status = .Some(officialpb.EchoStatus{ code: 2; message: msg })
+		if let .Err(e) = c.UnaryCall(ctx, q) {
+			if e.code != 2 || e.message != msg { return .Err(e) }
+		} else {
+			return .Err(fail)
+		}
+		if name == "special_status_message" { return .Ok(.()) }
+		let s = try c.FullDuplexCall(Ctx())
+		var x = Out(0, 0)
+		x.response_status = q.response_status
+		try s.Send(x)
+		try s.CloseSend()
+		if let .Err(e) = s.Recv() {
+			if e.code == 2 && e.message == msg { return .Ok(.()) }
+			return .Err(e)
+		}
+		return .Err(fail)
+	}
+	if name == "custom_metadata" {
+		let h = Meta()
+		let v = try c.UnaryCall(h, Req(1, 1))
+		try Verify(v.payload, 1)
+		try VerifyMeta(h)
+		ctx = Meta()
+	}
+	if name == "timeout_on_sleeping_server" {
+		ctx.TimeoutMillis(1)
+	}
+	let s = match c.FullDuplexCall(ctx) {
+		.Ok(x) => x
+		.Err(e) => {
+			if name == "timeout_on_sleeping_server" { return Expect(e, 4) }
+			return .Err(e)
+		}
+	}
+	if name == "timeout_on_sleeping_server" {
+		if let .Err(e) = s.Send(Out(27182, 0)) {
+			return Expect(e, 4)
+		}
+		if let .Err(e) = s.Recv() {
+			return Expect(e, 4)
+		}
+		return .Err(fail)
+	}
+	if name == "ping_pong" || name == "cancel_after_first_response" || name == "custom_metadata" {
+		var i = 0
+		for n in sizes {
+			let want = if name == "custom_metadata" { 1 as I32 } else { replies[i] }
+			try s.Send(Out(if name == "custom_metadata" { 1 as I32 } else { n }, want))
+			let v = try s.Recv()
+			if let .Some(r) = v {
+				try Verify(r.payload, want)
+			} else {
+				return .Err(fail)
+			}
+			if name == "cancel_after_first_response" {
+				ctx.Cancel()
+				if let .Err(e) = s.Recv() {
+					return Expect(e, 1)
+				}
+				return .Err(fail)
+			}
+			if name == "custom_metadata" { break }
+			i += 1
+		}
+	} else if name != "empty_stream" {
+		return .Err(fail)
+	}
+	try s.CloseSend()
+	let end = try s.Recv()
+	if let .Some(_) = end {
+		return .Err(fail)
+	}
+	if name == "custom_metadata" {
+		try VerifyMeta(ctx)
+	}
+	.Ok(.())
+}
+
+pub fun Main() -> I64 {
+	if os.Env("PORT") == "" { return 2 }
+	let cases = ["empty_unary", "large_unary", "client_streaming", "server_streaming", "ping_pong", "empty_stream", "timeout_on_sleeping_server", "cancel_after_begin", "cancel_after_first_response", "status_code_and_message", "special_status_message", "custom_metadata", "unimplemented_method", "unimplemented_service", "orca_per_rpc", "orca_oob", "rpc_soak", "channel_soak"]
+	for name in cases {
+		let cc = Connect()
+		let result = Run(officialpb.TestServiceClient{ conn: cc }, name)
+		cc.Close()
+		if let .Err(e) = result {
+			Println("FAIL " + name + " " + I64ToString(e.code) + " " + e.message)
+			return 1
+		}
+		Println("PASS " + name)
+	}
+	0
+}

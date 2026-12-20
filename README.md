@@ -9,7 +9,8 @@ A gRPC client and server over HTTP/2 for Lin 0.16.1. This repository includes th
 - **Message size.** `ClientConn` and `Server` buffer each complete message, even in streaming RPCs. By default, both the received payload and the decoded message must fit within 4 MiB. Set `ctx.limit` for responses and `server.limit` for requests, in bytes. Increasing a limit also increases potential memory use. Gzip is the only supported compression codec.
 - **Concurrency and backpressure.** Each stream supports one reader and one writer at a time. The server advertises 100 concurrent streams per connection. Incoming headers and trailers share a 64 KiB budget per stream. If another fragment or event arrives when the 512-entry receive queue is full, the stream resets. Read responses promptly or cancel the call.
 - **Timeouts and shutdown.** An RPC deadline can expire while the system resolver or TCP connection attempt is still running. `GracefulStop()` has no forced shutdown timeout. An unfinished TLS handshake or a long-lived stream can delay shutdown.
-- **Routing and retries.** Configure targets before use. Only `pick_first` and `round_robin` are available. Retries are off by default and apply only to explicitly idempotent unary calls that return `UNAVAILABLE` before initial response headers. Streaming calls are never replayed. xDS and channelz are unsupported.
+- **Linux ARM64 reconnects.** One TLS loopback run stalled after clearing and restoring the address list. A bounded rerun and a separate 25-cycle address replacement test passed. The cause has not been established. Run the suite with its process timeouts enabled.
+- **Routing and retries.** Set initial targets before use and use `UpdateAddresses` for later changes. Only `pick_first` and `round_robin` are available. Retries are off by default and apply only to explicitly idempotent unary calls that return `UNAVAILABLE` before initial response headers. Streaming calls are never replayed. xDS and channelz are unsupported.
 - **Code generation.** [protoc-gen-lin](tools/protoc-gen-lin) accepts self-contained proto3 schemas. It rejects imports, explicit `oneof` groups and extensions. Maps become lists of entry messages and enums become `I32` values. Unknown fields are discarded on decode, so decoding and re-encoding can lose data from newer schemas.
 
 On macOS and Linux the transport sets `MSG_NOSIGNAL` per write. [The send helper](src/send.lin) uses Lin 0.16.1 TCP field offsets and netpoll functions. Recheck these when upgrading Lin. Windows uses the standard TCP sender.
@@ -94,6 +95,31 @@ pub fun Echo(conn: grpc.ClientConn, encoded: String) -> String ! grpc.Status {
 
 See [the three-way example](tests/interop/peer.lin) for generated unary, client streaming, server streaming and bidirectional RPCs.
 
+### Connection state and keepalive
+
+`conn.GetState()` returns `IDLE`, `CONNECTING`, `READY`, `TRANSIENT_FAILURE` or `SHUTDOWN`. `conn.Connect()` starts an asynchronous connection attempt. Readiness requires the peer's HTTP/2 SETTINGS. `conn.WaitForStateChange(ctx, previous)` returns false on cancellation or timeout. Read the state again after each wakeup. Call `Connect` again or start another RPC after failure. An opened RPC is never automatically replayed on a replacement connection.
+
+Use `conn.UpdateAddresses([.("127.0.0.1", 50051)])` to replace the endpoint list at runtime. New calls use the new list. Removed sessions drain their existing streams. An empty list reports failure. Only mutate `targets` directly before first use. Hostnames use the existing IPv4 resolver. The application supplies address updates. No DNS watcher runs in the background.
+
+Keepalive is off by default. Set fields on `conn.keepalive` or `server.keepalive` before use. Durations are milliseconds.
+
+| Field | Behavior |
+| --- | --- |
+| `intervalMillis` | A positive interval enables PING. The client minimum is 10000 and the server minimum is 1000. |
+| `timeoutMillis` | Close an unresponsive transport after this interval following a PING. The default is 20000. |
+| `permitWithoutStream` | Permit client PINGs with no active calls. Set it on both peers when needed. |
+| `minTimeMillis` | Server enforcement interval for client PINGs. Defaults to 300000 when enforcement is enabled. |
+| `maxIdleMillis` | Drain a server connection with no streams after this interval. |
+| `maxAgeMillis`, `graceMillis` | Send GOAWAY at the configured age. A positive grace period limits remaining stream lifetime. Zero grace allows existing streams to finish. |
+
+Server enforcement activates with keepalive, idle or age limits, a positive minimum interval or permission for idle PINGs. More than two strikes causes GOAWAY with `too_many_pings`. Timers use the connection's monotonic clock. Connection age is deterministic. The client does not adjust its configured interval after GOAWAY.
+
+### Metadata and status details
+
+Use `grpc.CopyMetadata(md)`, `grpc.JoinMetadata([a, b])`, `grpc.GetMetadata(md, key)`, `grpc.SetMetadata(md, key, values)`, `grpc.AppendMetadata(md, key, values)` and `grpc.DeleteMetadata(md, key)`. Helpers normalize key case and preserve the order of values for each key. A server can flush accumulated headers with `stream.SendHeader(extra)` before sending a message. A second call returns an error.
+
+For a non-OK handler result, call `stream.context.SetDetails(status, [.(typeURL, serializedValue)])` and return that status. The client reads `ctx.details` as ordered protobuf Any type URLs and byte values after the RPC. The raw `google.rpc.Status` remains in `ctx.trailers` under `grpc-status-details-bin`. A conflicting code yields INTERNAL. Applications decode the individual Any values. Invalid UTF-8 in the error message drops structured details.
+
 ### protoc-gen-lin
 
 The plugin consumes a standard CodeGeneratorRequest. It needs Python 3 and the Python `protobuf` package on the build host. With `protoc-gen-lin` on PATH, omit the explicit `--plugin` flag. Use a fresh output directory for each Lin module, passing its schemas together in one invocation.
@@ -117,6 +143,19 @@ node tests/http2.mjs ./h2peer /path/to/test-cert.pem /path/to/test-key.pem
 mkdir -p .lin/py
 python3 -m grpc_tools.protoc -Itests/proto --python_out=.lin/py --grpc_python_out=.lin/py echo.proto
 PYTHONPATH=.lin/py python3 tests/grpc_test.py ./grpcpeer /path/to/test-cert.pem /path/to/test-key.pem
+```
+
+### grpc-go v1.86.0 test ports
+
+[The inventory](tests/grpc-go/cases.tsv) lists 2,228 named tests from the [v1.86.0 source](https://github.com/grpc/grpc-go/tree/v1.86.0), including subpackages. It counts each named Test function or suite method once, without expanding table rows, subtests or suite entry points named just `Test`. The source column and line number identify the original. This is an incomplete port. Only `ported` counts as an equivalent pass. `partial` identifies a subset of assertions. `difference` records deliberate limits on headers and retries. `pending` and `excluded` are unported. Go-specific runtime tests, xDS and channelz have exclusion notes.
+
+The [runner](tests/grpc-go/run.py) executes Lin tests and checks the mapped assertions in both TLS and h2c logs for each loopback program. It fails on a missing assertion, timeout, build error or test failure. A successful exit covers the mapped assertions only. Python orchestrates the programs. No Go runtime, generated bindings or external server is required. Use a trusted test certificate valid for 127.0.0.1 and its matching key.
+
+```sh
+export CERT=/path/to/test-cert.pem KEY=/path/to/test-key.pem
+python3 tests/grpc-go/run.py
+# Optional source inventory verification with a local v1.86.0 checkout
+python3 tests/grpc-go/run.py --source /path/to/grpc-go
 ```
 
 ### Lin-to-Lin Echo
@@ -164,3 +203,16 @@ cp tests/interop/go.sum .lin/official.sum
 grpc_dir=$(cd tests/interop && go list -m -f '{{.Dir}}' google.golang.org/grpc)
 python3 tests/interop/official.py .lin/official .lin/go-client "$grpc_dir" "$CERT" "$KEY"
 ```
+
+### Lin client against grpc.testing.TestService
+
+[The Lin client](tests/grpc-go/testservice.lin) implements all 18 case names from grpc-go v1.86.0's interop script. It uses generated bindings and checks the payloads, status, metadata and stream endings itself. The ORCA cases inspect the trailer and the reporting stream directly. They do not change routing or test a load balancer. The two short soak checks each issue ten RPCs. These interoperability checks are separate from the named Go test inventory.
+
+Generate `src/officialpb` as above. Start the Lin or Go TestService on loopback with ORCA enabled. For the Lin peer, run `CERT="$CERT" KEY="$KEY" .lin/official` in another terminal and use its printed port. Set `PORT` to that port before running the client.
+
+```sh
+lin build tests/grpc-go/testservice.lin --opt speed -o .lin/testservice
+CA="$CERT" PORT="$PORT" .lin/testservice
+```
+
+For an explicit h2c run, start the Lin peer with `CERT="" KEY="" .lin/official`, update `PORT` and run `CA="" PORT="$PORT" .lin/testservice`.

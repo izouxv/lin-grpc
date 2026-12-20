@@ -1,0 +1,967 @@
+// Adapted to Lin from grpc-go v1.86.0 tests. Copyright gRPC authors.
+// Apache-2.0. See tests/grpc-go/{LICENSE,NOTICE.txt,cases.tsv}.
+
+import tls.grpc
+import std.net
+import std.os
+import std.strings
+import std.time
+
+fun Context() -> grpc.Context {
+	var ctx = grpc.Context.New()
+	ctx.TimeoutMillis(8000)
+	ctx
+}
+
+fun Byte(i: I64) -> String {
+	let b = StringBuilder.New()
+	b.AppendByte(i as U8)
+	b.Build()
+}
+
+fun Check(ok: Bool, name: String) -> Unit ! grpc.Status {
+	if !ok { return .Err(grpc.Error(13, name)) }
+	Println("PASS " + name)
+	.Ok(.())
+}
+
+fun Expect(result: String ! grpc.Status, code: I64, name: String) -> Unit ! grpc.Status {
+	if let .Err(e) = result {
+		if e.code != code {
+			return .Err(grpc.Error(e.code, name + " expected " + I64ToString(code) + " got " + e.message))
+		}
+		return Check(true, name)
+	}
+	.Err(grpc.Error(13, name + " unexpectedly succeeded"))
+}
+
+fun Echo(s: grpc.Stream) -> grpc.Status {
+	let data = match s.One() {
+		.Ok(x) => x
+		.Err(e) => {
+			return e
+		}
+	}
+	if data == "empty" { return grpc.OK() }
+	if data == "error" { return grpc.Error(13, "format verbs: %v%s") }
+	if data == "badutf" { return grpc.Error(2, "hello" + Byte(255) + "世界") }
+	if data == "late" {
+		time.SleepMillis(100)
+	}
+	if data == "denied" { return grpc.Error(7, "denied") }
+	if data == "big" {
+		if let .Err(e) = s.Send("x".Repeat(4194305)) {
+			return e
+		}
+		return grpc.OK()
+	}
+	if data == "metadata" {
+		for pair in s.context.metadata {
+			if pair.0 == "x-test" || pair.0 == "data-bin" {
+				s.context.headers.Push(pair)
+			}
+		}
+		s.context.trailers.Push(.("result", "one"))
+		s.context.trailers.Push(.("result", "two"))
+	}
+	if let .Err(e) = s.Send(data) {
+		return e
+	}
+	if data == "twice" {
+		if let .Err(e) = s.Send(data) {
+			return e
+		}
+	}
+	grpc.OK()
+}
+
+fun Duplex(s: grpc.Stream) -> grpc.Status {
+	for {
+		let msg = match s.Recv() {
+			.Ok(x) => x
+			.Err(e) => {
+				return e
+			}
+		}
+		if let .Some(data) = msg {
+			if data == "fail" { return grpc.Error(5, "not found") }
+			if let .Err(e) = s.Send(data) {
+				return e
+			}
+		} else {
+			break
+		}
+	}
+	grpc.OK()
+}
+
+fun Collect(s: grpc.Stream) -> grpc.Status {
+	let buf = StringBuilder.New()
+	for {
+		let msg = match s.Recv() {
+			.Ok(x) => x
+			.Err(e) => {
+				return e
+			}
+		}
+		if let .Some(data) = msg {
+			buf.Append(data)
+		} else {
+			break
+		}
+	}
+	let text = buf.Build()
+	if text == "" { return grpc.OK() }
+	if text == "two-responses" {
+		if let .Err(e) = s.Send("first") {
+			return e
+		}
+	}
+	if text == "fail" { return grpc.Error(5, "not found") }
+	if let .Err(e) = s.Send(text) {
+		return e
+	}
+	if text == "late error" { return grpc.Error(7, "after send") }
+	grpc.OK()
+}
+
+fun Unary(c: grpc.ClientConn) -> Unit ! grpc.Status {
+	let path = "/core/Echo"
+	let empty = try c.Invoke(Context(), path, "")
+	try Check(empty == "", "TestInvoke")
+	try Expect(c.Invoke(Context(), "/absent/Call", ""), 12, "TestNoService")
+	try Expect(c.Invoke(Context(), path, "denied"), 7, "TestFailedEmptyUnary")
+	for test in [.("error", "format verbs: %v%s"), .("badutf", "hello�世界")] {
+		match c.Invoke(Context(), path, test.0) {
+			.Ok(_) => {
+				return .Err(grpc.Error(13, "missing status"))
+			}
+			.Err(e) => {
+				try Check(e.message == test.1 && e.code == if test.0 == "error" { 13 } else { 2 }, if test.0 == "error" { "TestInvokeErrorSpecialChars" } else { "TestStatusInvalidUTF8Message" })
+			}
+		}
+	}
+	try Expect(c.Invoke(Context(), path, "empty"), 13, "TestUnaryRPC_ServerSendsOnlyTrailersWithOK")
+	try Expect(c.Invoke(Context(), path, "twice"), 13, "TestUnaryRPC_ServerCallSendMsgTwice")
+	let large = "abc".Repeat(100000)
+	let data = try c.Invoke(Context(), path, large)
+	try Check(data == large, "TestLargeUnary")
+	try Expect(c.Invoke(Context(), path, "big"), 8, "TestMaxMsgSizeClientDefault")
+	for compressed in [false, true] {
+		var small = Context()
+		small.compress = compressed
+		small.limit = 1024
+		let msg = "a".Repeat(1024)
+		let exact = try c.Invoke(small, path, msg)
+		try Check(exact == msg, if compressed { "TestCompressOK" } else { "TestIdentityEncoding" })
+		var above = Context()
+		above.compress = compressed
+		above.limit = 1024
+		try Expect(c.Invoke(above, path, msg + "x"), 8, "TestExceedMsgLimit")
+	}
+	let md = Context()
+	let binary = Byte(0) + Byte(255)
+	md.metadata.Push(.("x-test", "first"))
+	md.metadata.Push(.("x-test", "second"))
+	md.metadata.Push(.("data-bin", binary))
+	_ = try c.Invoke(md, path, "metadata")
+	try Check(md.headers.Len() == 3 && md.headers[2].1 == binary, "TestMetadataUnaryRPC")
+	try Check(md.headers[0].1 == "first" && md.headers[1].1 == "second", "TestMetadataOrderUnaryRPC")
+	try Check(md.trailers.Len() == 2 && md.trailers[0].1 == "one" && md.trailers[1].1 == "two", "TestMultipleSetTrailerUnaryRPC")
+	for pair in [.(Byte(25), "value"), .("test", Byte(25)), .("/", "value"), .("", "value")] {
+		let invalid = Context()
+		invalid.metadata.Push(pair)
+		try Expect(c.Invoke(invalid, path, ""), 13, "TestInvalidMetadata")
+	}
+	let active = Context()
+	_ = spawn {
+		time.SleepMillis(5)
+		active.Cancel()
+	}
+	try Expect(c.Invoke(active, path, "late"), 1, "TestCancel")
+	let cancelled = Context()
+	cancelled.Cancel()
+	try Expect(c.Invoke(cancelled, path, ""), 1, "TestInvokeCancel")
+	for ms in [-1, 0, 25] {
+		var deadline = Context()
+		deadline.TimeoutMillis(ms)
+		try Expect(c.Invoke(deadline, path, "late"), 4, if ms < 0 {
+			"TestNegativeRPCTimeout"
+		} else if ms == 0 {
+			"TestZeroSecondTimeout"
+		} else {
+			"TestRPCTimeout"
+		})
+	}
+	var long = Context()
+	long.TimeoutMillis(9223372036854775807)
+	let reply = try c.Invoke(long, path, "ok")
+	Check(reply == "ok", "TestLargeTimeout")
+}
+
+fun Streams(c: grpc.ClientConn) -> Unit ! grpc.Status {
+	let u = try c.Open(Context(), "/core/Echo")
+	try u.Send("one")
+	try u.CloseSend()
+	let one = try u.Recv()
+	try Check(one ?? "" == "one" && try u.Recv() == .None, "TestUnaryRPC_ClientCallRecvMsgTwice")
+	for count in [0, 2] {
+		let calls = try c.Open(Context(), "/core/Echo")
+		var i = 0
+		for i < count {
+			try calls.Send("data")
+			i += 1
+		}
+		try calls.CloseSend()
+		try Expect(calls.One(), 13, if count == 0 { "TestUnaryRPC_ClientSendsZeroRequests" } else { "TestUnaryRPC_CardinalityCheckEnabled_ClientSendsMultipleMessages" })
+	}
+	let twice = try c.Open(Context(), "/core/Collect")
+	try twice.Send("two-responses")
+	try twice.CloseSend()
+	try Expect(twice.One(), 13, "TestClientStreaming_ServerHandlerSendMsgAfterSendMsg")
+	let input = try c.Open(Context(), "/core/Collect")
+	for part in ["a", "bc", "d"] {
+		try input.Send(part)
+	}
+	try input.CloseSend()
+	let merged = try input.One()
+	try Check(merged == "abcd", "TestClientStreaming")
+	try Check(try input.Recv() == .None, "TestClientStreaming_ClientCallRecvMsgTwice")
+	for test in [.("", 13, "TestClientStreamingCardinalityViolation_ServerHandlerMissingSendAndClose"), .("fail", 5, "TestClientStreamingError"), .("late error", 7, "TestClientStreaming_ReturnErrorAfterSendAndClose")] {
+		let stream = try c.Open(Context(), "/core/Collect")
+		if test.0 != "" {
+			try stream.Send(test.0)
+		}
+		try stream.CloseSend()
+		try Expect(stream.One(), test.1, test.2)
+	}
+	let chat = try c.Open(Context(), "/core/Chat")
+	for n in [27182, 8, 1828, 45904] {
+		let data = "x".Repeat(n)
+		try chat.Send(data)
+		let got = try chat.Recv()
+		if got ?? "" != data { return .Err(grpc.Error(13, "ping pong mismatch")) }
+	}
+	try chat.CloseSend()
+	try Check(try chat.Recv() == .None, "TestPingPong")
+	for compress in [false, true] {
+		var ctx = Context()
+		ctx.compress = compress
+		let stream = try c.Open(ctx, "/core/Chat")
+		try stream.Send("first")
+		_ = try stream.Recv()
+		_ = spawn {
+			time.SleepMillis(10)
+			ctx.Cancel()
+		}
+		try Expect(stream.One(), 1, if compress { "TestCancelWhileRecvingWithCompression" } else { "stream cancellation" })
+	}
+	let ctx = Context()
+	let idle = try c.Open(ctx, "/core/Chat")
+	ctx.Cancel()
+	try Expect(idle.One(), 1, "TestCancelNoIO")
+	.Ok(.())
+}
+
+fun Health(c: grpc.ClientConn, s: grpc.Server) -> Unit ! grpc.Status {
+	let base = "/grpc.health.v1.Health/"
+	let req = Byte(10) + Byte(3) + "svc"
+	try Expect(c.Invoke(Context(), base + "Check", req), 5, "unknown service")
+	let overall = try c.Invoke(Context(), base + "Check", "")
+	let watch = try c.Open(Context(), base + "Watch")
+	try watch.Send(req)
+	try watch.CloseSend()
+	let unknown = try watch.Recv()
+	try Check(unknown ?? "" == Byte(8) + Byte(3), "unknown health watch")
+	s.SetServing("svc", true)
+	let current = try c.Invoke(Context(), base + "Check", req)
+	let latest = try Watch(c, "svc")
+	let first = try latest.Recv()
+	try Check(first ?? "" == Byte(8) + Byte(1), "TestHealthWatchSetServiceStatusBeforeClientCallsWatch")
+	latest.Cancel()
+	let up = try watch.Recv()
+	try Check(up ?? "" == Byte(8) + Byte(1), "TestHealthCheckWatchStateChange")
+	s.SetServing("svc", true)
+	time.SleepMillis(60)
+	s.SetServing("svc", false)
+	let down = try watch.Recv()
+	let final = try c.Invoke(Context(), base + "Check", req)
+	try Check(overall == Byte(8) + Byte(1) && current == overall && final == Byte(8) + Byte(2), "TestHealthCheckServingStatus")
+	try Check(down ?? "" == Byte(8) + Byte(2), "TestHealthWatchSameStatus")
+	watch.Cancel()
+	let list = try c.Invoke(Context(), base + "List", "")
+	var size = 0
+	for entry in [.("", 1), .("svc", 2), .("core", 1), .("new", 2), .("newer", 1)] {
+		let value = Byte(10) + Byte(entry.0.Len()) + entry.0 + Byte(18) + Byte(2) + Byte(8) + Byte(entry.1)
+		let expected = Byte(10) + Byte(value.Len()) + value
+		if list.IndexOf(expected) < 0 {
+			return .Err(grpc.Error(13, "health list " + entry.0))
+		}
+		size += expected.Len()
+	}
+	try Check(list.Len() == size, "TestList")
+	var n = 0
+	// Five entries already exist including overall and core.
+	for n < 95 {
+		s.SetServing(I64ToString(n), true)
+		n += 1
+	}
+	_ = try c.Invoke(Context(), base + "List", "")
+	s.SetServing("overflow", true)
+	Expect(c.Invoke(Context(), base + "List", ""), 8, "TestListResourceExhausted")
+}
+
+fun Policy(c: grpc.ClientConn, count: Mutex[I64]) -> Unit ! grpc.Status {
+	let path = "/core/Retry"
+	for allowed in [false, true] {
+		var ctx = Context()
+		ctx.attempts = 4
+		ctx.idempotent = allowed
+		count.Set(0)
+		let result = c.Invoke(ctx, path, "retry")
+		if !allowed {
+			try Expect(result, 14, "TestNoRetry")
+			try Check(count.Get() == 1, "no implicit replay")
+		} else {
+			let got = try result
+			try Check(got == "ok" && ctx.details.Len() == 0 && count.Get() == 3 && ctx.trailers.Len() == 1 && ctx.trailers[0].1 == "3", "TestRetryUnary")
+		}
+	}
+	for kind in ["commit", "limit", "permanent"] {
+		var ctx = Context()
+		ctx.attempts = 2
+		ctx.idempotent = true
+		count.Set(0)
+		try Expect(c.Invoke(ctx, path, kind), if kind == "permanent" { 7 } else { 14 }, kind)
+		try Check(count.Get() == if kind == "limit" { 2 } else { 1 }, "attempt count " + kind)
+	}
+	count.Set(0)
+	let st = try c.Open(Context(), path)
+	try st.Send("retry")
+	try st.CloseSend()
+	try Expect(st.One(), 14, "TestNoRetry")
+	Check(count.Get() == 1, "no streaming replay")
+}
+
+fun Chain(s: grpc.Stream, next: grpc.Handler, label: String) -> grpc.Status {
+	if s.path != "/core/Chain" { return next(s) }
+	s.context.headers.Push(.("visit", label))
+	let result = next(s)
+	s.context.trailers.Push(.("leave", label))
+	result
+}
+
+fun Interceptors(c: grpc.ClientConn) -> Unit ! grpc.Status {
+	for stream in [false, true] {
+		let ctx = Context()
+		ctx.metadata.Push(.("start", "parent"))
+		let path = "/core/Chain"
+		if stream {
+			let call = try c.Open(ctx, path)
+			try call.Send("echo")
+			try call.CloseSend()
+			let got = try call.One()
+			try Check(got == "echo", "TestStreamClientInterceptor")
+		} else {
+			let got = try c.Invoke(ctx, path, "echo")
+			try Check(got == "echo", "TestUnaryClientInterceptor")
+		}
+		try Check(ctx.metadata.Len() == 3 && ctx.metadata[1].1 == "first" && ctx.metadata[2].1 == "second", if stream { "TestChainStreamClientInterceptor_ContextValuePropagation" } else { "TestChainUnaryClientInterceptor_ContextValuePropagation" })
+		try Check(ctx.headers.Len() == 2 && ctx.headers[0].1 == "first" && ctx.headers[1].1 == "second" && ctx.trailers.Len() == 2 && ctx.trailers[0].1 == "second" && ctx.trailers[1].1 == "first", if stream { "TestChainStreamServerInterceptor" } else { "TestChainUnaryServerInterceptor" })
+	}
+	.Ok(.())
+}
+
+fun Output(s: grpc.Stream) -> grpc.Status {
+	let data = match s.One() {
+		.Ok(v) => v
+		.Err(e) => {
+			return e
+		}
+	}
+	if data == "fail" { return grpc.Error(5, "missing") }
+	for n in [31415, 9, 2653, 58979] {
+		if let .Err(e) = s.Send("s".Repeat(n)) {
+			return e
+		}
+	}
+	grpc.OK()
+}
+
+fun ReceiveOutput(call: grpc.Stream) -> Unit ! grpc.Status {
+	for n in [31415, 9, 2653, 58979] {
+		let got = try call.Recv()
+		if got ?? "" != "s".Repeat(n) { return .Err(grpc.Error(13, "output mismatch")) }
+	}
+	if try call.Recv() != .None { return .Err(grpc.Error(13, "expected EOF")) }
+	.Ok(.())
+}
+
+fun ServerStreaming(c: grpc.ClientConn) -> Unit ! grpc.Status {
+	let path = "/core/Output"
+	for name in ["TestServerStreaming", "TestServerStreamingConcurrent"] {
+		let finished = Channel[Bool].New(8)
+		let total = if name == "TestServerStreaming" { 1 } else { 8 }
+		var i = 0
+		for i < total {
+			let call = try c.Open(Context(), path)
+			try call.Send("")
+			try call.CloseSend()
+			_ = spawn {
+				let ok = ReceiveOutput(call).Ok() != .None
+				_ = finished <- ok
+			}
+			i += 1
+		}
+		for i > 0 {
+			if !(<-finished ?? false) { return .Err(grpc.Error(13, name)) }
+			i -= 1
+		}
+		try Check(true, name)
+	}
+	for mode in ["fail", "two", "zero"] {
+		let call = try c.Open(Context(), path)
+		if mode != "zero" {
+			try call.Send(mode)
+		}
+		if mode == "two" {
+			try call.Send(mode)
+		}
+		try call.CloseSend()
+		try Expect(call.One(), if mode == "fail" { 5 } else { 13 }, if mode == "fail" {
+			"TestFailedServerStreaming"
+		} else if mode == "two" {
+			"TestServerStreaming_ClientSendsMultipleMessages"
+		} else {
+			"TestServerStreaming_ClientSendsZeroRequests"
+		})
+	}
+	.Ok(.())
+}
+
+fun WaitState(cc: grpc.ClientConn, wanted: String) -> Bool {
+	let ctx = Context()
+	for {
+		let current = cc.GetState()
+		if current == wanted { return true }
+		if !cc.WaitForStateChange(ctx, current) { return false }
+	}
+	false
+}
+
+fun Addresses(first: I64, second: I64, plain: Bool) -> Unit ! grpc.Status {
+	let host = "127.0.0.1"
+	var cc = grpc.ClientConn.New(host, first, os.Env("CERT"))
+	cc.plain = plain
+	defer {
+		cc.Close()
+	}
+	try Check(cc.GetState() == "IDLE", "starts idle")
+	let cancelled = Context()
+	cancelled.Cancel()
+	try Check(!cc.WaitForStateChange(cancelled, "IDLE"), "state wait cancellation")
+	cc.Connect()
+	try Check(WaitState(cc, "READY"), "TestChannelIdleness_Connect")
+	let chat = try cc.Open(Context(), "/core/Chat")
+	try chat.Send("a")
+	try Check(try chat.Recv() == .Some("a"), "before resolver update")
+	cc.UpdateAddresses([.(host, first)])
+	try Check(cc.GetState() == "READY", "TestUpdateAddresses_NoopIfCalledWithSameAddresses")
+	cc.UpdateAddresses([.(host, second)])
+	let reply = try cc.Invoke(Context(), "/core/Echo", "one")
+	try chat.Send("b")
+	try chat.CloseSend()
+	try Check(reply == "two" && try chat.Recv() == .Some("b") && try chat.Recv() == .None, "TestPickFirst_AddressesRemoved")
+	cc.UpdateAddresses([])
+	try Expect(cc.Invoke(Context(), "/core/Echo", ""), 14, "TestStateTransitions_WithRPC_ResolverUpdateContainsNoAddresses")
+	try Check(cc.GetState() == "TRANSIENT_FAILURE", "TestPickFirstLeaf_EmptyAddressList")
+	cc.UpdateAddresses([.(host, first), .(host, second)])
+	cc.Connect()
+	try Check(WaitState(cc, "READY") && try cc.Invoke(Context(), "/core/Echo", "one") == "one", "TestPickFirstLeaf_SimpleResolverUpdate_FirstServerReady")
+	cc.Close()
+	cc.Connect()
+	cc.UpdateAddresses([.(host, second)])
+	try Check(cc.GetState() == "SHUTDOWN", "terminal shutdown")
+	Expect(cc.Invoke(Context(), "/core/Echo", ""), 14, "RPC after close")
+}
+
+fun Reconnect(up: I64, down: I64, plain: Bool) -> Unit ! grpc.Status {
+	let host = "127.0.0.1"
+	var c = grpc.ClientConn.New(host, down, os.Env("CERT"))
+	c.plain = plain
+	defer {
+		c.Close()
+	}
+	c.Connect()
+	try Check(WaitState(c, "TRANSIENT_FAILURE"), "failed dial")
+	c.UpdateAddresses([.(host, down), .(host, up)])
+	c.Connect()
+	try Check(WaitState(c, "READY"), "TestStateTransitions_MultipleAddrsEntersReady")
+	let reply = try c.Invoke(Context(), "/core/Echo", "reply")
+	Check(reply == "reply", "TestPickFirstLeaf_SimpleResolverUpdate_FirstServerUnReady")
+}
+
+fun RoundRobin(first: I64, plain: Bool) -> Unit ! grpc.Status {
+	var second = grpc.Server.New(os.Env("CERT"), os.Env("KEY"))
+	second.plain = plain
+	second.Register("/core/Echo", (s: grpc.Stream) => {
+		if let .Err(e) = s.One() {
+			return e
+		}
+		if let .Err(e) = s.Send("two") {
+			return e
+		}
+		grpc.OK()
+	})
+	let l = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(x) => x
+		.Err(e) => {
+			return .Err(grpc.Error(14, e))
+		}
+	}
+	let port = l.Port()
+	_ = spawn {
+		_ = second.Serve(l)
+	}
+	var cc = grpc.ClientConn.New("127.0.0.1", first, os.Env("CERT"))
+	cc.plain = plain
+	cc.policy = "round_robin"
+	cc.targets.Push(.("127.0.0.1", port))
+	defer {
+		cc.Close()
+		second.GracefulStop()
+	}
+	try Addresses(first, port, plain)
+	for want in ["one", "two", "one", "two", "one", "two"] {
+		let got = try cc.Invoke(Context(), "/core/Echo", "one")
+		if got != want { return .Err(grpc.Error(13, "round robin " + got)) }
+	}
+	try Check(true, "TestRoundRobin_Basic")
+	second.GracefulStop()
+	for _ in [1, 2, 3] {
+		let got = try cc.Invoke(Context(), "/core/Echo", "one")
+		if got != "one" { return .Err(grpc.Error(13, "round robin failover")) }
+	}
+	try Check(true, "TestRoundRobin_OneServerDown")
+	try Reconnect(first, port, plain)
+	var down = grpc.ClientConn.New("127.0.0.1", port, os.Env("CERT"))
+	down.plain = plain
+	down.policy = "round_robin"
+	defer {
+		down.Close()
+	}
+	Expect(down.Invoke(Context(), "/core/Echo", "one"), 14, "TestRoundRobin_AllServersDown")
+}
+
+fun Graceful(c: grpc.ClientConn, s: grpc.Server) -> Unit ! grpc.Status {
+	let stream = try c.Open(Context(), "/core/Chat")
+	try stream.Send("before")
+	let first = try stream.Recv()
+	if first ?? "" != "before" { return .Err(grpc.Error(13, "chat setup")) }
+	let stopped = Mutex[Bool].New(false)
+	_ = spawn {
+		s.GracefulStop()
+		stopped.Set(true)
+	}
+	time.SleepMillis(60)
+	try Check(!stopped.Get(), "TestGracefulStopBlocksUntilGRPCConnectionsTerminate")
+	var fresh = grpc.ClientConn.New(c.targets[0].0, c.targets[0].1, os.Env("CERT"))
+	fresh.plain = c.plain
+	defer {
+		fresh.Close()
+	}
+	try Expect(fresh.Invoke(Context(), "/core/Echo", "after"), 14, "reject new calls during graceful stop")
+	try stream.Send("after")
+	try stream.CloseSend()
+	let last = try stream.Recv()
+	try Check(last ?? "" == "after" && try stream.Recv() == .None, "TestGracefulStop")
+	var n = 0
+	for !stopped.Get() && n < 500 {
+		time.SleepMillis(2)
+		n += 1
+	}
+	Check(stopped.Get(), "TestGracefulStopClosesConnAfterLastStream")
+}
+
+fun Watch(c: grpc.ClientConn, service: String) -> grpc.Stream ! grpc.Status {
+	let stream = try c.Open(Context(), "/grpc.health.v1.Health/Watch")
+	let req = if service == "" { "" } else { Byte(10) + Byte(service.Len()) + service }
+	try stream.Send(req)
+	try stream.CloseSend()
+	.Ok(stream)
+}
+
+fun MultiWatch(c: grpc.ClientConn, s: grpc.Server) -> Unit ! grpc.Status {
+	let core = try Watch(c, "core")
+	let ready = try core.Recv()
+	core.Cancel()
+	let a = try Watch(c, "new")
+	var other = grpc.ClientConn.New(c.targets[0].0, c.targets[0].1, os.Env("CERT"))
+	other.plain = c.plain
+	defer {
+		other.Close()
+	}
+	let b = try Watch(other, "new")
+	let all = try Watch(c, "")
+	let one = try a.Recv()
+	let two = try b.Recv()
+	let initial = try all.Recv()
+	let up = Byte(8) + Byte(1)
+	let down = Byte(8) + Byte(2)
+	try Check(ready ?? "" == up, "TestHealthWatchServiceStatusSetBeforeStartingServer")
+	try Check(one ?? "" == Byte(8) + Byte(3) && one == two, "both services unknown")
+	s.SetServing("new", false)
+	let x = try a.Recv()
+	let y = try b.Recv()
+	try Check(x ?? "" == down && y ?? "" == down, "TestHealthWatchMultipleClients")
+	s.SetServing("", false)
+	let total = try all.Recv()
+	try Check(initial ?? "" == up && total ?? "" == down, "TestHealthWatchOverallServerHealthChange")
+	a.Cancel()
+	b.Cancel()
+	all.Cancel()
+	let watch = try Watch(c, "newer")
+	let unknown = try watch.Recv()
+	s.SetServing("newer", true)
+	let changed = try watch.Recv()
+	try Check(unknown ?? "" == Byte(8) + Byte(3) && changed ?? "" == up, "TestHealthWatchDefaultStatusChange")
+	watch.Cancel()
+	s.SetServing("", true)
+	.Ok(.())
+}
+
+fun Headers(s: grpc.Stream) -> grpc.Status {
+	let mode = match s.One() {
+		.Ok(text) => text
+		.Err(e) => {
+			return e
+		}
+	}
+	for item in s.context.metadata {
+		s.context.headers.Push(item)
+	}
+	if mode == "send" {
+		if let .Err(e) = s.SendHeader([.("k", "b")]) {
+			return e
+		}
+		if s.SendHeader([]).Ok() != .None {
+			return grpc.Error(13, "accepted duplicate SendHeader")
+		}
+	} else {
+		s.context.headers.Push(.("k", "b"))
+	}
+	s.context.trailers.Push(.("k", "c"))
+	s.context.trailers.Push(.("k", "d"))
+	if mode == "error" { return grpc.Error(3, "invalid response size") }
+	if let .Err(e) = s.Send("ok") {
+		return e
+	}
+	grpc.OK()
+}
+
+fun Rich(s: grpc.Stream) -> grpc.Status {
+	let mode = match s.One() {
+		.Ok(text) => text
+		.Err(e) => {
+			return e
+		}
+	}
+	if mode == "invalid" {
+		let invalid = grpc.Error(13, Byte(255) + Byte(254) + Byte(253))
+		_ = s.context.SetDetails(invalid, [.("type.googleapis.com/grpc.testing.Empty", "")])
+		return invalid
+	}
+	let status = grpc.Error(10, "test msg")
+	if mode == "raw" || mode == "both" {
+		s.context.trailers.Push(.("grpc-status-details-bin", "random text"))
+	}
+	if mode == "mismatch" {
+		s.context.trailers.Push(.("grpc-status-details-bin", Byte(8) + Byte(1)))
+	}
+	if mode == "both" || mode == "detail" {
+		if let .Err(e) = s.context.SetDetails(status, [.("type.googleapis.com/test.Detail", Byte(10) + Byte(3) + "abc")]) {
+			return e
+		}
+	}
+	status
+}
+
+fun Details(c: grpc.ClientConn) -> Unit ! grpc.Status {
+	for mode in ["basic", "raw", "mismatch", "detail", "both"] {
+		let ctx = Context()
+		let e = match c.Invoke(ctx, "/core/Rich", mode) {
+			.Ok(_) => {
+				return .Err(grpc.Error(13, "missing status"))
+			}
+			.Err(err) => err
+		}
+		let values = grpc.GetMetadata(ctx.trailers, "grpc-status-details-bin")
+		if mode == "mismatch" {
+			if e.code != 13 || e.message.IndexOf("mismatch") < 0 || values.Len() != 1 || values[0] != Byte(8) + Byte(1) {
+				return .Err(e)
+			}
+			continue
+		}
+		if e.code != 10 || e.message != "test msg" { return .Err(e) }
+		if mode == "detail" || mode == "both" {
+			let url = "type.googleapis.com/test.Detail"
+			let value = Byte(10) + Byte(3) + "abc"
+			let any = Byte(10) + Byte(url.Len()) + url + Byte(18) + Byte(value.Len()) + value
+			let raw = Byte(8) + Byte(10) + Byte(18) + Byte(8) + "test msg" + Byte(26) + Byte(any.Len()) + any
+			if values.Len() != 1 || values[0] != raw || ctx.details.Len() != 1 || ctx.details[0].0 != url || ctx.details[0].1 != value {
+				return .Err(grpc.Error(13, "bad Any"))
+			}
+		} else {
+			if ctx.details.Len() != 0 || mode == "basic" && values.Len() != 0 || mode == "raw" && (values.Len() != 1 || values[0] != "random text") {
+				return .Err(e)
+			}
+		}
+	}
+	try Check(true, "TestStatusDetails")
+	let invalid = Context()
+	if let .Err(e) = c.Invoke(invalid, "/core/Rich", "invalid") {
+		return Check(e.code == 13 && e.message == "���" && invalid.details.Len() == 0, "TestStatusInvalidUTF8Details")
+	}
+	.Err(grpc.Error(13, "unexpected success"))
+}
+
+fun HeaderCases(c: grpc.ClientConn) -> Unit ! grpc.Status {
+	for streaming in [false, true] {
+		for mode in ["send", "set", "error"] {
+			let ctx = Context()
+			ctx.metadata.Push(.("k", "a"))
+			ctx.metadata.Push(.("blob-bin", Byte(0) + Byte(255)))
+			let result = if streaming {
+				let stream = try c.Open(ctx, "/core/Headers")
+				try stream.Send(mode)
+				try stream.CloseSend()
+				stream.One()
+			} else {
+				c.Invoke(ctx, "/core/Headers", mode)
+			}
+			if mode == "error" {
+				try Expect(result, 3, "non-OK with headers")
+			} else if try result != "ok" {
+				return .Err(grpc.Error(13, "missing response"))
+			}
+			let suffix = if streaming { "StreamingRPC" } else { "UnaryRPC" }
+			let name = if mode == "send" { "TestSetAndSendHeader" + suffix } else { "TestMultipleSetHeader" + suffix + if mode == "error" { "Error" } else { "" } }
+			try Check(String.Join(grpc.GetMetadata(ctx.headers, "K"), ",") == "a,b" && grpc.GetMetadata(ctx.headers, "blob-bin")[0] == Byte(0) + Byte(255), name)
+			if streaming && mode == "set" {
+				try Check(String.Join(grpc.GetMetadata(ctx.trailers, "k"), ",") == "c,d", "TestMultipleSetTrailerStreamingRPC")
+				try Check(ctx.headers.Len() == 3 && ctx.trailers.Len() == 2, "TestMetadataStreamingRPC")
+			}
+		}
+	}
+	Details(c)
+}
+
+fun PingSizes(c: grpc.ClientConn) -> Unit ! grpc.Status {
+	for item in [.(1, "1B"), .(1024, "1KB"), .(65536, "64KB"), .(1048576, "1MB")] {
+		let stream = try c.Open(Context(), "/core/Chat")
+		let data = Byte(0).Repeat(item.0)
+		let start = time.Instant.Now()
+		for {
+			try stream.Send(data)
+			if try stream.Recv() != .Some(data) {
+				return .Err(grpc.Error(13, "ping size or data"))
+			}
+			if start.Elapsed().AsMillis() >= 10 { break }
+		}
+		try stream.CloseSend()
+		try Check(try stream.Recv() == .None, "TestPingPong" + item.1)
+	}
+	.Ok(.())
+}
+
+fun Lifecycle(port: I64, plain: Bool, started: Channel[Bool], finished: Channel[I64], release: Channel[Bool]) -> Unit ! grpc.Status {
+	var client = grpc.ClientConn.New("127.0.0.1", port, os.Env("CERT"))
+	client.plain = plain
+	defer {
+		client.Close()
+	}
+	try Expect(client.Invoke(Context(), "a-method-name-without-any-slashes", ""), 12, "TestMalformedStreamMethod")
+	let method = "/core/Barrier"
+	let call = try client.Open(Context(), method)
+	try call.Send("block")
+	time.SleepMillis(40)
+	try Check(select {
+		<-started {
+			false
+		}
+		_ {
+			true
+		}
+	}, "TestUnaryRPC_CardinalityCheckEnabled_ServerWaitsForClientHalfClose")
+	try call.CloseSend()
+	if !(<-started ?? false) { return .Err(grpc.Error(13, "not started")) }
+	let returned = Mutex[Bool].New(false)
+	let answer = Channel[Bool].New(1)
+	_ = spawn {
+		let result = call.One()
+		returned.Set(true)
+		_ = answer <- result.Ok() == .Some(method)
+	}
+	time.SleepMillis(40)
+	let waited = !returned.Get()
+	_ = release <- true
+	try Check(waited && <-answer ?? false, "TestClientStreaming_RecvWaitsForServerHandlerRetrun")
+	let name = try client.Invoke(Context(), method, "method")
+	try Check(name == method, "TestGRPCMethod")
+	for close in [false, true] {
+		let ctx = Context()
+		let response = Channel[I64].New(1)
+		_ = spawn {
+			let status = match client.Invoke(ctx, method, "cancel") {
+				.Ok(_) => 0
+				.Err(e) => e.code
+			}
+			_ = response <- status
+		}
+		if !(<-started ?? false) { return .Err(grpc.Error(13, "no server signal")) }
+		if close {
+			client.Close()
+		} else {
+			ctx.Cancel()
+		}
+		let serverCode = <-finished ?? 0
+		let clientCode = <-response ?? 0
+		try Check(serverCode == 1 && (close || clientCode == 1), if close { "TestServerContextCanceledOnClosedConnection" } else { "TestClientCancellationPropagatesUnary" })
+	}
+	.Ok(.())
+}
+
+fun Run(plain: Bool) -> Unit ! grpc.Status {
+	var server = grpc.Server.New(os.Env("CERT"), os.Env("KEY"))
+	server.plain = plain
+	server.Register("/core/Echo", Echo)
+	server.Register("/core/Headers", Headers)
+	server.Register("/core/Rich", Rich)
+	server.Register("/core/Chat", Duplex)
+	server.Register("/core/Collect", Collect)
+	server.Register("/core/Output", Output)
+	server.Register("/core/Chain", Echo)
+	server.interceptors.Push((s: grpc.Stream, next: grpc.Handler) => Chain(s, next, "first"))
+	server.interceptors.Push((s: grpc.Stream, next: grpc.Handler) => Chain(s, next, "second"))
+	let count = Mutex[I64].New(0)
+	server.Register("/core/Retry", (s: grpc.Stream) => {
+		let input = match s.One() {
+			.Ok(v) => v
+			.Err(e) => {
+				return e
+			}
+		}
+		count.With((n) => {
+			*n = *n + 1
+		})
+		let turn = count.Get()
+		s.context.trailers.Push(.("attempt", I64ToString(turn)))
+		if input == "commit" {
+			s.context.headers.Push(.("commit", "yes"))
+		}
+		if input == "permanent" { return grpc.Error(7, "permanent") }
+		if turn < 3 {
+			let st = grpc.Error(14, "unavailable")
+			_ = s.context.SetDetails(st, [.("test.type", "previous")])
+			return st
+		}
+		if let .Err(e) = s.Send("ok") {
+			return e
+		}
+		grpc.OK()
+	})
+	let started = Channel[Bool].New(1)
+	let finished = Channel[I64].New(1)
+	let release = Channel[Bool].New(1)
+	server.Register("/core/Barrier", (s: grpc.Stream) => {
+		let data = match s.One() {
+			.Ok(v) => v
+			.Err(e) => {
+				return e
+			}
+		}
+		if data == "cancel" {
+			_ = started <- true
+			let start = time.Instant.Now()
+			for s.context.Status().code == 0 && start.Elapsed().AsMillis() < 4000 {
+				time.SleepMillis(1)
+			}
+			_ = finished <- s.context.Status().code
+			return s.context.Status()
+		}
+		if let .Err(e) = s.Send(s.path) {
+			return e
+		}
+		if data == "block" {
+			_ = started <- true
+			_ = <-release
+		}
+		grpc.OK()
+	})
+
+	server.EnableHealth()
+	let l = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(x) => x
+		.Err(e) => {
+			return .Err(grpc.Error(14, e))
+		}
+	}
+	let port = l.Port()
+	let done = Channel[Bool].New(1)
+	_ = spawn {
+		let result = server.Serve(l)
+		_ = done <- result.Ok() != .None
+	}
+	var c = grpc.ClientConn.New("127.0.0.1", port, os.Env("CERT"))
+	c.plain = plain
+	defer {
+		c.Close()
+		server.GracefulStop()
+	}
+	c.interceptors.Push((ctx: grpc.Context, path: String) => {
+		if path == "/core/Chain" {
+			if ctx.metadata.Len() != 1 || ctx.metadata[0].1 != "parent" {
+				return grpc.Error(13, "parent context lost")
+			}
+			ctx.metadata.Push(.("chain", "first"))
+		}
+		grpc.OK()
+	})
+	c.interceptors.Push((ctx: grpc.Context, path: String) => {
+		if path == "/core/Chain" {
+			if ctx.metadata.Len() != 2 || ctx.metadata[1].1 != "first" || ctx.metadata[0].1 != "parent" {
+				return grpc.Error(13, "chain context lost")
+			}
+			ctx.metadata.Push(.("chain", "second"))
+		}
+		grpc.OK()
+	})
+	try Lifecycle(port, plain, started, finished, release)
+	try Unary(c)
+	try HeaderCases(c)
+	try PingSizes(c)
+	try Streams(c)
+	try ServerStreaming(c)
+	try Interceptors(c)
+	try Policy(c, count)
+	try MultiWatch(c, server)
+	try Health(c, server)
+	try RoundRobin(port, plain)
+	try Graceful(c, server)
+	c.Close()
+	server.GracefulStop()
+	server.GracefulStop()
+	Check(<-done ?? false, "TestServerGracefulStopIdempotent")
+}
+
+pub fun Main() -> I64 {
+	if os.Env("CERT") == "" || os.Env("KEY") == "" { return 2 }
+	for plain in [true, false] {
+		Println(if plain { "h2c" } else { "TLS" })
+		if let .Err(e) = Run(plain) {
+			Println("FAIL " + I64ToString(e.code) + " " + e.message)
+			return 1
+		}
+	}
+	0
+}

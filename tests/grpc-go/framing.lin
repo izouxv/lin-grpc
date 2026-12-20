@@ -1,0 +1,202 @@
+// Adapted to Lin from grpc-go v1.86.0 tests. Copyright gRPC authors.
+// Apache-2.0. See tests/grpc-go/{LICENSE,NOTICE.txt,cases.tsv}.
+
+// Feed independently framed messages through HTTP/2 into the actual gRPC client.
+import std.net
+import std.os
+import std.strings
+import tls.grpc
+import tls.http2
+import tls.grpc.gzip
+
+fun Bytes(values: List[I64]) -> String {
+	let b = StringBuilder.New()
+	for v in values {
+		b.AppendByte(v as U8)
+	}
+	b.Build()
+}
+
+fun Respond(w: http2.Wire) {
+	var path = ""
+	for {
+		let p = match w.Receive() {
+			.Ok(x) => x
+			.Err(_) => {
+				return
+			}
+		}
+		for field in p.fields {
+			if field.0 == ":path" {
+				path = field.1
+			}
+		}
+		if p.end { break }
+	}
+	let h: http2.Fields = [.(":status", "200"), .("content-type", "application/grpc")]
+	if path == "/test/checksum" {
+		h.Push(.("grpc-encoding", "gzip"))
+	}
+	if path == "/test/identity" {
+		h.Push(.("grpc-encoding", "identity"))
+	}
+	if path == "/test/unknown" {
+		h.Push(.("grpc-encoding", "unknown"))
+	}
+	if path == "/test/binary" {
+		h.Push(.("x-bin", "???"))
+	}
+	if path == "/test/http" {
+		_ = w.Respond([.(":status", "403"), .("content-type", "text/plain")], true)
+		return
+	}
+	if !w.Respond(h, false) { return }
+	match path {
+		"/test/empty" => {
+			_ = w.Send(Bytes([0, 0, 0, 0, 0]))
+		}
+		"/test/one" => {
+			_ = w.Send(Bytes([0, 0, 0, 0, 1, 97]))
+		}
+		"/test/truncated" => {
+			_ = w.Send(Bytes([1, 0]))
+		}
+		"/test/short" => {
+			_ = w.Send(Bytes([0, 0, 0, 0, 10, 97]))
+		}
+		"/test/large" => {
+			_ = w.Send(Bytes([0, 1, 0, 0, 0]) + "x".Repeat(16777216))
+		}
+		"/test/multiple" => {
+			_ = w.Send(Bytes([0, 0, 0, 0, 1, 97, 0, 0, 0, 0, 2, 98, 99, 0, 0, 0, 0, 1, 100]))
+		}
+		"/test/split" => {
+			for i in [0, 0, 0, 0, 1, 97] {
+				if !w.Send(Bytes([i])) { return }
+			}
+		}
+		"/test/checksum" => {
+			let data = gzip.Compress("a".Repeat(1024))
+			let pos = data.Len() - 8
+			let bad = data.Slice(0, pos) + Bytes([255 - data.ByteAt(pos) as I64]) + data.Slice(pos + 1, data.Len())
+			_ = w.Send(Bytes([1, 0, 0, 0, bad.Len()]) + bad)
+		}
+		"/test/identity" => {
+			_ = w.Send(Bytes([1, 0, 0, 0, 1, 97]))
+		}
+		"/test/missing" => {
+			_ = w.Send(Bytes([1, 0, 0, 0, 1, 97]))
+		}
+		"/test/unknown" => {
+			_ = w.Send(Bytes([1, 0, 0, 0, 1, 97]))
+		}
+		_ => {}
+	}
+	_ = w.End([.("grpc-status", "0")])
+}
+
+fun Read(c: grpc.ClientConn, kind: String) -> grpc.Stream ! grpc.Status {
+	var ctx = grpc.Context.New()
+	ctx.TimeoutMillis(if kind == "large" { 120000 } else { 10000 })
+	ctx.limit = 16777216
+	let s = try c.Open(ctx, "/test/" + kind)
+	try s.Send("")
+	try s.CloseSend()
+	.Ok(s)
+}
+
+fun Cases(c: grpc.ClientConn) -> Unit ! grpc.Status {
+	for test in [.("eof", 0), .("empty", 0), .("one", 0), .("truncated", 13), .("short", 13), .("large", 0), .("split", 0), .("multiple", 0), .("http", 7), .("checksum", 13), .("binary", 13), .("unknown", 13), .("identity", 13), .("missing", 13)] {
+		let kind = test.0
+		let stream = try Read(c, kind)
+		if test.1 != 0 {
+			match stream.Recv() {
+				.Ok(_) => {
+					return .Err(grpc.Error(13, "expected error " + kind))
+				}
+				.Err(e) => {
+					if e.code != test.1 { return .Err(grpc.Error(e.code, kind + " " + e.message)) }
+					if kind == "checksum" && e.message.IndexOf("checksum") < 0 { return .Err(e) }
+					match stream.Recv() {
+						.Err(again) => {
+							if e.code != again.code || e.message != again.message {
+								return .Err(grpc.Error(13, "changed error " + kind))
+							}
+						}
+						.Ok(_) => {
+							return .Err(grpc.Error(13, "lost error " + kind))
+						}
+					}
+				}
+			}
+		} else {
+			let expected: List[String] = []
+			if kind == "empty" {
+				expected.Push("")
+			}
+			if kind == "one" || kind == "split" {
+				expected.Push("a")
+			}
+			if kind == "large" {
+				expected.Push("x".Repeat(16777216))
+			}
+			if kind == "multiple" {
+				expected.Push("a")
+				expected.Push("bc")
+				expected.Push("d")
+			}
+			for item in expected {
+				let got = try stream.Recv()
+				if got == .None || got ?? "" != item {
+					return .Err(grpc.Error(13, "unexpected data " + kind))
+				}
+			}
+			if try stream.Recv() != .None {
+				return .Err(grpc.Error(13, "missing EOF " + kind))
+			}
+		}
+		Println("PASS " + kind)
+	}
+	Println("PASS TestReadGivesSameErrorAfterAnyErrorOccurs")
+	.Ok(.())
+}
+
+fun Run(plain: Bool) -> Unit ! String {
+	var listener = try net.TcpListener.Listen("127.0.0.1", 0)
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+	let done = Channel[Bool].New(1)
+	_ = spawn {
+		if let .Ok(tcp) = listener.Accept() {
+			if let .Ok(link) = http2.Accept(tcp, os.Env("CERT"), os.Env("KEY"), plain, Respond, http2.Keepalive.Disabled()) {
+				link.Wait()
+				_ = done <- true
+				return
+			}
+		}
+		_ = done <- false
+	}
+	var c = grpc.ClientConn.New("127.0.0.1", port, os.Env("CERT"))
+	c.plain = plain
+	let result = Cases(c)
+	c.Close()
+	if let .Err(e) = result {
+		return .Err(I64ToString(e.code) + " " + e.message)
+	}
+	if !(<-done ?? false) { return .Err("server failed") }
+	.Ok(.())
+}
+
+pub fun Main() -> I64 {
+	if os.Env("CERT") == "" || os.Env("KEY") == "" { return 2 }
+	for plain in [true, false] {
+		Println(if plain { "h2c" } else { "TLS" })
+		if let .Err(e) = Run(plain) {
+			Println("FAIL " + e)
+			return 1
+		}
+	}
+	0
+}

@@ -1,0 +1,447 @@
+// Adapted to Lin from grpc-go v1.86.0 tests. Copyright gRPC authors.
+// Apache-2.0. See tests/grpc-go/{LICENSE,NOTICE.txt,cases.tsv}.
+import std.net
+import std.os
+import std.strings
+import std.time
+import tls
+import tls.grpc
+
+fun Check(ok: Bool, label: String) -> Unit ! String {
+	if !ok { return .Err(label) }
+	Println("PASS " + label)
+	.Ok(.())
+}
+
+fun Byte(n: I64) -> String {
+	let b = StringBuilder.New()
+	b.AppendByte(n as U8)
+	b.Build()
+}
+
+fun Frame(kind: I64, flags: I64, data: String) -> String {
+	Byte(0).Repeat(2) + Byte(data.Len()) + Byte(kind) + Byte(flags) + Byte(0).Repeat(4) + data
+}
+
+// A minimal peer that can deliberately withhold SETTINGS or PING ACKs.
+struct Peer {
+	tcp: net.TcpStream
+	secure: ?tls.Stream
+}
+
+def Peer {
+	fun Send(self, bytes: String) -> Unit ! String {
+		var offset = 0
+		for offset < bytes.Len() {
+			let part = bytes.Slice(offset, bytes.Len())
+			let n = match self.secure {
+				.Some(c) => try c.Write(part)
+				.None => try tls.SendTCP(self.tcp, part)
+			}
+			if n <= 0 { return .Err("write failed") }
+			offset += n
+		}
+		.Ok(.())
+	}
+
+	fun Read(self, n: I64) -> String ! String {
+		var data = ""
+		for data.Len() < n {
+			let part = match self.secure {
+				.Some(c) => try c.Read(n - data.Len())
+				.None => try self.tcp.Recv(n - data.Len())
+			}
+			if part == "" { return .Err("EOF") }
+			data += part
+		}
+		.Ok(data)
+	}
+
+	fun Next(self, kind: I64) -> String ! String {
+		for {
+			let h = try self.Read(9)
+			let n = h.ByteAt(0) as I64 * 65536 + h.ByteAt(1) as I64 * 256 + h.ByteAt(2) as I64
+			let body = try self.Read(n)
+			if h.ByteAt(3) as I64 == kind { return .Ok(body) }
+		}
+		.Err("missing frame")
+	}
+
+	fun Close(self) {
+		if let .Some(c) = self.secure {
+			c.Close()
+		} else {
+			var socket = self.tcp
+			socket.Close()
+		}
+	}
+}
+
+fun Wait(c: grpc.ClientConn, state: String) -> Bool {
+	var ctx = grpc.Context.New()
+	ctx.TimeoutMillis(4000)
+	for {
+		let current = c.GetState()
+		if current == state { return true }
+		if !c.WaitForStateChange(ctx, current) { return false }
+	}
+	false
+}
+
+fun Accept(l: net.TcpListener, plain: Bool) -> Peer ! String {
+	var tcp = try l.Accept()
+	tcp.SetReadTimeoutMs(15000)
+	if plain { return .Ok(Peer{ tcp: tcp; secure: .None }) }
+	let c = try tls.Accept(tcp, os.Env("CERT"), os.Env("KEY"), ["h2"])
+	.Ok(Peer{ tcp: tcp; secure: .Some(c) })
+}
+
+fun Dial(port: I64, plain: Bool) -> Peer ! String {
+	if plain {
+		var tcp = try net.TcpStream.Connect("127.0.0.1", port)
+		tcp.SetReadTimeoutMs(4000)
+		return .Ok(Peer{ tcp: tcp; secure: .None })
+	}
+	let c = try tls.Connect("127.0.0.1", port, os.Env("CERT"), ["h2"])
+	.Ok(Peer{ tcp: c.Transport(); secure: .Some(c) })
+}
+
+fun Preface() -> String {
+	"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+}
+
+fun Client(plain: Bool) -> Unit ! String {
+	var l = try net.TcpListener.Listen("127.0.0.1", 0)
+	defer {
+		l.Close()
+	}
+	var c = grpc.ClientConn.New("127.0.0.1", l.Port(), os.Env("CERT"))
+	c.plain = plain
+	c.keepalive.intervalMillis = 1
+	c.keepalive.timeoutMillis = 300
+	c.keepalive.permitWithoutStream = true
+	defer {
+		c.Close()
+	}
+	c.Connect()
+	let first = try Accept(l, plain)
+	if try first.Read(24) != Preface() { return .Err("wrong client preface") }
+	try Check(c.GetState() == "CONNECTING", "TCP alone is not READY")
+	first.Close()
+	if !Wait(c, "TRANSIENT_FAILURE") { return .Err("early close not observed") }
+	c.Connect()
+	let peer = try Accept(l, plain)
+	defer {
+		peer.Close()
+	}
+	if try peer.Read(24) != Preface() { return .Err("missing preface") }
+	let start = time.Instant.Now()
+	try peer.Send(Frame(4, 0, ""))
+	try Check(Wait(c, "READY"), "TestStateTransitions_SingleAddress")
+	let ping = try peer.Next(6)
+	let ms = start.Elapsed().AsMillis()
+	try Check(ping.Len() == 8 && ms >= 9900 && ms < 14000, "TestKeepaliveClientFrequency")
+	try Check(Wait(c, "IDLE") && start.Elapsed().AsMillis() - ms >= 250, "TestKeepaliveClientClosesUnresponsiveServer")
+	c.Connect()
+	let pending = try Accept(l, plain)
+	defer {
+		pending.Close()
+	}
+	_ = try pending.Read(24)
+	c.Close()
+	Check(c.GetState() == "SHUTDOWN", "close while waiting for SETTINGS")
+}
+
+fun Hold(s: grpc.Stream) -> grpc.Status {
+	for {
+		match s.Recv() {
+			.Err(e) => {
+				return e
+			}
+			.Ok(msg) => {
+				if let .Some(data) = msg {
+					if let .Err(e) = s.Send(data) {
+						return e
+					}
+				} else {
+					return grpc.OK()
+				}
+			}
+		}
+	}
+	grpc.OK()
+}
+
+fun Busy(c: grpc.ClientConn, age: Bool) -> Unit ! grpc.Status {
+	var ctx = grpc.Context.New()
+	ctx.TimeoutMillis(5000)
+	let stream = try c.Open(ctx, "/test/Hold")
+	try stream.Send("one")
+	if try stream.Recv() != .Some("one") {
+		return .Err(grpc.Error(13, "initial message"))
+	}
+	if age {
+		if !Wait(c, "IDLE") { return .Err(grpc.Error(13, "no GOAWAY")) }
+		try stream.Send("two")
+		if try stream.Recv() != .Some("two") {
+			return .Err(grpc.Error(13, "lost stream during grace"))
+		}
+		if let .Err(e) = stream.Recv() {
+			if e.code == 14 { return .Ok(.()) }
+		}
+		return .Err(grpc.Error(13, "age grace not enforced"))
+	}
+	time.SleepMillis(1000)
+	try stream.Send("two")
+	try stream.CloseSend()
+	if try stream.Recv() != .Some("two") || try stream.Recv() != .None {
+		return .Err(grpc.Error(13, "lost active stream"))
+	}
+	.Ok(.())
+}
+
+fun Server(plain: Bool, kind: String) -> Unit ! String {
+	let l = try net.TcpListener.Listen("127.0.0.1", 0)
+	let port = l.Port()
+	var s = grpc.Server.New(os.Env("CERT"), os.Env("KEY"))
+	s.plain = plain
+	s.Register("/test/Hold", Hold)
+	if kind == "idle" {
+		s.keepalive.maxIdleMillis = 150
+	}
+	if kind == "age" {
+		s.keepalive.maxAgeMillis = 300
+		s.keepalive.graceMillis = 500
+	}
+	if kind == "ping" {
+		s.keepalive.intervalMillis = 1
+		s.keepalive.timeoutMillis = 250
+	}
+	if kind.StartsWith("enforce") {
+		s.keepalive.minTimeMillis = if kind.EndsWith("bad") { 5000 } else { 40 }
+		s.keepalive.permitWithoutStream = !kind.EndsWith("bad")
+	}
+	_ = spawn {
+		_ = s.Serve(l)
+	}
+	defer {
+		s.GracefulStop()
+	}
+	var c = grpc.ClientConn.New("127.0.0.1", port, os.Env("CERT"))
+	c.plain = plain
+	defer {
+		c.Close()
+	}
+	if kind == "age" || kind == "idle" {
+		if let .Err(e) = Busy(c, kind == "age") {
+			return .Err(kind + " " + e.message)
+		}
+		if kind == "age" { return Check(true, "TestMaxConnectionAge") }
+		try Check(true, "TestMaxConnectionIdleBusyClient")
+		return Check(Wait(c, "IDLE"), "TestMaxConnectionIdle")
+	}
+	let raw = try Dial(port, plain)
+	defer {
+		raw.Close()
+	}
+	try raw.Send(Preface() + Frame(4, 0, ""))
+	_ = try raw.Next(4)
+	try raw.Send(Frame(4, 1, ""))
+	if kind.StartsWith("enforce") {
+		return Enforcement(raw, plain, kind.IndexOf("busy") >= 0, kind.EndsWith("bad"))
+	}
+	c.Connect()
+	if !Wait(c, "READY") { return .Err("failed to connect") }
+	let start = time.Instant.Now()
+	let ping = try raw.Next(6)
+	if ping.Len() != 8 || start.Elapsed().AsMillis() < 850 {
+		return .Err("server ping interval")
+	}
+	let eof = try raw.tcp.Recv(1024)
+	if plain && eof != "" { return .Err("unexpected data") }
+	if !plain && eof != "" && try raw.tcp.Recv(1024) != "" {
+		return .Err("expected TLS closure")
+	}
+	try Check(start.Elapsed().AsMillis() >= 1100, "TestKeepaliveServerClosesUnresponsiveClient")
+	time.SleepMillis(1100)
+	Check(c.GetState() == "READY", "TestKeepaliveServerWithResponsiveClient")
+}
+
+fun Dormant(plain: Bool) -> Unit ! String {
+	var l = try net.TcpListener.Listen("127.0.0.1", 0)
+	defer {
+		l.Close()
+	}
+	var c = grpc.ClientConn.New("127.0.0.1", l.Port(), os.Env("CERT"))
+	c.plain = plain
+	c.keepalive.intervalMillis = 10000
+	c.keepalive.timeoutMillis = 250
+	defer {
+		c.Close()
+	}
+	c.Connect()
+	let raw = try Accept(l, plain)
+	defer {
+		raw.Close()
+	}
+	_ = try raw.Read(24)
+	try raw.Send(Frame(4, 0, ""))
+	if !Wait(c, "READY") { return .Err("no server preface") }
+	time.SleepMillis(10800)
+	try Check(c.GetState() == "READY", "TestKeepaliveClientOpenWithUnresponsiveServer")
+	var ctx = grpc.Context.New()
+	ctx.TimeoutMillis(3000)
+	let call = match c.Open(ctx, "/test/Hold") {
+		.Ok(x) => x
+		.Err(e) => {
+			return .Err(e.message)
+		}
+	}
+	_ = try raw.Next(1)
+	let ping = try raw.Next(6)
+	if let .Err(e) = call.Recv() {
+		return Check(ping.Len() == 8 && e.code == 14 && Wait(c, "IDLE"), "TestKeepaliveClientClosesWithActiveStreams")
+	}
+	.Err("expected transport timeout")
+}
+
+fun Responsive(plain: Bool, idle: Bool) -> Unit ! String {
+	let l = try net.TcpListener.Listen("127.0.0.1", 0)
+	let port = l.Port()
+	var s = grpc.Server.New(os.Env("CERT"), os.Env("KEY"))
+	s.plain = plain
+	s.keepalive.minTimeMillis = 5000
+	s.keepalive.permitWithoutStream = !idle
+	s.Register("/test/Hold", Hold)
+	_ = spawn {
+		_ = s.Serve(l)
+	}
+	defer {
+		s.GracefulStop()
+	}
+	var c = grpc.ClientConn.New("127.0.0.1", port, os.Env("CERT"))
+	c.plain = plain
+	c.keepalive.intervalMillis = 10000
+	c.keepalive.timeoutMillis = 300
+	c.keepalive.permitWithoutStream = !idle
+	defer {
+		c.Close()
+	}
+	c.Connect()
+	if !Wait(c, "READY") { return .Err("connection failure") }
+	time.SleepMillis(11000)
+	if c.GetState() != "READY" { return .Err("lost connection") }
+	var ctx = grpc.Context.New()
+	ctx.TimeoutMillis(3000)
+	if let .Ok(v) = c.Invoke(ctx, "/test/Hold", "alive") {
+		return Check(v == "alive", if idle { "TestKeepaliveServerEnforcementWithDormantKeepaliveOnClient" } else { "TestKeepaliveClientStaysHealthyWithResponsiveServer" })
+	}
+	.Err("RPC after idle failed")
+}
+
+fun Enforcement(raw: Peer, plain: Bool, active: Bool, abusive: Bool) -> Unit ! String {
+	if active {
+		// HPACK static table references for POST, scheme, authority, path and content-type.
+		let scheme = if plain { 134 } else { 135 }
+		let path = "/test/Hold"
+		let block = Byte(131) + Byte(scheme) + Byte(1) + Byte(1) + "x" + Byte(4) + Byte(path.Len()) + path + Byte(15) + Byte(16) + Byte(16) + "application/grpc"
+		let headers = Frame(1, 4, block)
+		try raw.Send(headers.Slice(0, 8) + Byte(1) + block)
+	}
+	let data = "12345678"
+	for _ in [1, 2, 3, 4] {
+		if !abusive {
+			time.SleepMillis(90)
+		}
+		try raw.Send(Frame(6, 0, data))
+		if !abusive && try raw.Next(6) != data { return .Err("wrong PING ACK") }
+	}
+
+	if abusive {
+
+		let frame = try raw.Next(7)
+		return Check(frame.Len() >= 8 && frame.ByteAt(7) == 11 && frame.EndsWith("too_many_pings"), if active { "TestKeepaliveServerEnforcementWithAbusiveClientWithRPC" } else { "TestKeepaliveServerEnforcementWithAbusiveClientNoRPC" })
+	}
+	Check(true, if active { "TestKeepaliveServerEnforcementWithObeyingClientWithRPC" } else { "TestKeepaliveServerEnforcementWithObeyingClientNoRPC" })
+}
+
+fun PendingRPC(plain: Bool) -> Unit ! String {
+	var l = try net.TcpListener.Listen("127.0.0.1", 0)
+	defer {
+		l.Close()
+	}
+	for action in ["cancel", "timeout", "close"] {
+		var c = grpc.ClientConn.New("127.0.0.1", l.Port(), os.Env("CERT"))
+		c.plain = plain
+		var ctx = grpc.Context.New()
+		ctx.TimeoutMillis(if action == "timeout" { 500 } else { 5000 })
+		let status = Channel[grpc.Status].New(1)
+		let start = time.Instant.Now()
+		_ = spawn {
+			match c.Invoke(ctx, "/test/Pending", "") {
+				.Ok(_) => {
+					_ = status <- grpc.OK()
+				}
+				.Err(e) => {
+					_ = status <- e
+				}
+			}
+		}
+		let raw = try Accept(l, plain)
+		if try raw.Read(24) != Preface() { return .Err("preface") }
+		_ = try raw.Next(4)
+		if action == "cancel" {
+			ctx.Cancel()
+		}
+		if action == "close" {
+			c.Close()
+		}
+		let result = <-status ?? grpc.OK()
+		raw.Close()
+		c.Close()
+		if start.Elapsed().AsMillis() > 3000 { return .Err("cancellation too slow") }
+		if action == "close" {
+			try Check(result.code == 1 && result.message.IndexOf("client connection is closing") >= 0, "TestClientConnClose_WithPendingRPC")
+		} else if result.code != if action == "cancel" { 1 } else { 4 } {
+			return .Err("unexpected pending RPC code " + I64ToString(result.code))
+		}
+	}
+	Check(true, "TestClientHonorsConnectContext")
+}
+
+fun Run(plain: Bool) -> Unit ! String {
+	let result = Channel[Unit ! String].New(4)
+	_ = spawn {
+		_ = result <- Dormant(plain)
+	}
+	_ = spawn {
+		_ = result <- Responsive(plain, true)
+	}
+	_ = spawn {
+		_ = result <- Responsive(plain, false)
+	}
+	_ = spawn {
+		_ = result <- Client(plain)
+	}
+	try PendingRPC(plain)
+	for kind in ["idle", "age", "enforce-bad", "enforce-busy-bad", "enforce-ok", "enforce-busy-ok", "ping"] {
+		try Server(plain, kind)
+	}
+	for _ in [1, 2, 3, 4] {
+		let item = <-result ?? .Err("client exited")
+		_ = try item
+	}
+	.Ok(.())
+}
+
+pub fun Main() -> I64 {
+	if os.Env("CERT") == "" || os.Env("KEY") == "" { return 2 }
+	for plain in [true, false] {
+		Println(if plain { "h2c" } else { "TLS" })
+		if let .Err(e) = Run(plain) {
+			Println("FAIL " + e)
+			return 1
+		}
+	}
+	0
+}

@@ -6,13 +6,16 @@ struct Pool {
 	links: Map[I64, http2.Session]
 	draining: List[http2.Session]
 	next: I64
-	closed: Bool
+	closed: Mutex[Bool]
+	state: Mutex[String]
+	updating: Mutex[I64]
 }
 
 pub struct ClientConn {
 	pub targets: List[struct(String, I64)]
 	pub policy: String
 	pub plain: Bool
+	pub keepalive: http2.Keepalive
 	pub interceptors: List[(Context, String) -> Status]
 	ca: String
 	gate: Channel[I64]
@@ -33,14 +36,14 @@ type DialResult = http2.Session ! String
 
 // A dial may still be inside the system resolver when the RPC expires.
 // The unbuffered handoff keeps late sessions out of the pool.
-fun ConnectTo(ctx: Context, host: String, port: I64, ca: String, plain: Bool) -> DialResult {
+fun ConnectTo(pool: ^Pool, ctx: Context, host: String, port: I64, ca: String, plain: Bool, keepalive: http2.Keepalive) -> DialResult {
 	let ready = Channel[DialResult].New(0)
 	var abandoned = Channel[I64].New(1)
 	defer {
 		abandoned.Close()
 	}
 	_ = spawn {
-		let result = http2.Dial(host, port, ca, plain, ctx.deadline)
+		let result = http2.Dial(host, port, ca, plain, ctx.deadline, keepalive)
 		select {
 			ready <- result {}
 			<-abandoned {
@@ -50,7 +53,7 @@ fun ConnectTo(ctx: Context, host: String, port: I64, ca: String, plain: Bool) ->
 			}
 		}
 	}
-	for ctx.Status().code == 0 {
+	for ctx.Status().code == 0 && !pool.closed.Get() && pool.updating.Get() == 0 {
 		let next = select {
 			let value = <-ready {
 				value
@@ -60,11 +63,28 @@ fun ConnectTo(ctx: Context, host: String, port: I64, ca: String, plain: Bool) ->
 			}
 		}
 		if let .Some(result) = next {
+			if let .Ok(link) = result {
+				// A TCP handshake alone does not establish an HTTP/2 transport.
+				for !link.Ready() {
+					if link.Closed() || link.Draining() || ctx.Status().code != 0 || pool.closed.Get() || pool.updating.Get() != 0 {
+						link.Stop()
+						return .Err("no HTTP/2 server preface")
+					}
+					time.SleepMillis(1)
+				}
+			}
 			return result
 		}
 		time.SleepMillis(1)
 	}
 	.Err("dial interrupted")
+}
+
+fun HasReady(p: ^Pool) -> Bool {
+	for _, link in p.links {
+		if link.Ready() { return true }
+	}
+	false
 }
 
 def ClientConn {
@@ -73,6 +93,7 @@ def ClientConn {
 			targets: [.(host, port)]
 			policy: "pick_first"
 			plain: false
+			keepalive: http2.Keepalive.Disabled()
 			ca: caFile
 			interceptors: []
 			gate: Channel[I64].New(1)
@@ -80,18 +101,125 @@ def ClientConn {
 			links: [:]
 			draining: []
 			next: 0
-			closed: false
+			closed: Mutex[Bool].New(false)
+			state: Mutex[String].New("IDLE")
+			updating: Mutex[I64].New(0)
 		}
 		}
 	}
 
+	pub fun GetState(self) -> String {
+		let p = self.pool
+		if p.closed.Get() { return "SHUTDOWN" }
+		if let .Ok = self.gate.TrySend(1) {
+			defer {
+				_ = <-self.gate
+			}
+			if p.state.Get() == "READY" && !HasReady(p) {
+				p.state.Set("IDLE")
+			}
+		}
+		if p.closed.Get() { return "SHUTDOWN" }
+		p.state.Get()
+	}
+
+	pub fun WaitForStateChange(self, ctx: Context, previous: String) -> Bool {
+		for self.GetState() == previous {
+			if ctx.Status().code != 0 { return false }
+			time.SleepMillis(1)
+		}
+		true
+	}
+
+	pub fun Connect(self) {
+		let state = self.GetState()
+		if state != "IDLE" && state != "TRANSIENT_FAILURE" { return }
+		_ = spawn {
+			var ctx = Context.New()
+			ctx.TimeoutMillis(20000)
+			_ = self.Pick(ctx)
+		}
+	}
+
+	pub fun UpdateAddresses(self, addresses: List[struct(String, I64)]) {
+		let p = self.pool
+		p.updating.With((n) => {
+			*n = *n + 1
+		})
+		_ = self.gate <- 1
+		defer {
+			p.updating.With((n) => {
+				*n = *n - 1
+			})
+			_ = <-self.gate
+		}
+		if p.closed.Get() { return }
+		let fresh: List[struct(String, I64)] = []
+		var same = self.targets.Len() == addresses.Len()
+		for a in addresses {
+			if same {
+				let old = self.targets[fresh.Len()]
+				if old.0 != a.0 || old.1 != a.1 {
+					same = false
+				}
+			}
+			fresh.Push(a)
+		}
+		if same { return }
+		let retained: Map[I64, http2.Session] = [:]
+		let live: List[http2.Session] = []
+		for link in p.draining {
+			if !link.Closed() {
+				live.Push(link)
+			}
+		}
+		var next = 0
+		for i, link in p.links {
+			if link.Closed() { continue }
+			var found = false
+			if i < self.targets.Len() && !link.Draining() {
+				let old = self.targets[i]
+				var j = 0
+				for a in fresh {
+					if old.0 == a.0 && old.1 == a.1 && !retained.Has(j) {
+						retained.Set(j, link)
+						if p.next == i {
+							next = j
+						}
+						found = true
+						break
+					}
+					j += 1
+				}
+			}
+			if !found {
+				link.Drain()
+				live.Push(link)
+			}
+		}
+		p.links = retained
+		p.draining = live
+		p.next = next
+		self.targets.Clear()
+		for a in fresh {
+			self.targets.Push(a)
+		}
+		p.state.Set(if fresh.Len() == 0 {
+			"TRANSIENT_FAILURE"
+		} else if HasReady(p) {
+			"READY"
+		} else {
+			"IDLE"
+		})
+	}
+
 	pub fun Close(self) {
+		self.pool.closed.Set(true)
 		_ = self.gate <- 1
 		defer {
 			_ = <-self.gate
 		}
-		if self.pool.closed { return }
-		self.pool.closed = true
+
 		for link in self.pool.draining {
 			link.Stop()
 		}
@@ -102,8 +230,10 @@ def ClientConn {
 
 	fun Pick(self, ctx: Context) -> struct(http2.Session, String) ! Status {
 		for {
+			if self.pool.closed.Get() { return .Err(Error(14, "connection closed")) }
 			if let .Ok = self.gate.TrySend(1) {
-				break
+				if self.pool.updating.Get() == 0 { break }
+				_ = <-self.gate
 			}
 			let st = ctx.Status()
 			if st.code != 0 { return .Err(st) }
@@ -113,7 +243,7 @@ def ClientConn {
 			_ = <-self.gate
 		}
 		let p = self.pool
-		if p.closed { return .Err(Error(14, "connection closed")) }
+		if p.closed.Get() { return .Err(Error(14, "connection closed")) }
 		if self.policy != "pick_first" && self.policy != "round_robin" {
 			return .Err(Error(3, "unknown policy"))
 		}
@@ -126,6 +256,7 @@ def ClientConn {
 			if let .Some(link) = p.links.Get(index) {
 				if !link.Closed() && !link.Draining() {
 					p.next = if self.policy == "round_robin" { index + 1 } else { index }
+					p.state.Set("READY")
 					return .Ok(.(link, addr))
 				}
 				_ = p.links.Delete(index)
@@ -141,26 +272,40 @@ def ClientConn {
 					p.draining = live
 				}
 			}
-			match ConnectTo(ctx, target.0, target.1, self.ca, self.plain) {
+			if p.closed.Get() || p.updating.Get() > 0 {
+				return .Err(Error(14, "dial interrupted"))
+			}
+			if !HasReady(p) {
+				p.state.Set("CONNECTING")
+			}
+			match ConnectTo(p, ctx, target.0, target.1, self.ca, self.plain, self.keepalive) {
 				.Ok(link) => {
 					p.links.Set(index, link)
 					p.next = if self.policy == "round_robin" { index + 1 } else { index }
+					p.state.Set("READY")
 					return .Ok(.(link, addr))
 				}
 				.Err(e) => {
-					if ctx.Status().code != 0 { return .Err(ctx.Status()) }
+					if p.closed.Get() { return .Err(Error(1, "client connection is closing")) }
+					if ctx.Status().code != 0 || p.updating.Get() != 0 {
+						if !HasReady(p) {
+							p.state.Set("IDLE")
+						}
+						if ctx.Status().code != 0 { return .Err(ctx.Status()) }
+						return .Err(Error(14, "address update"))
+					}
 					failure = e
 				}
 			}
 			i += 1
 		}
+		p.state.Set("TRANSIENT_FAILURE")
 		.Err(Error(14, failure))
 	}
 
 	pub fun Open(self, ctx: Context, path: String) -> Stream ! Status {
-		if !path.StartsWith("/") || ctx.limit < 0 {
-			return .Err(Error(3, "invalid method or limit"))
-		}
+		if !path.StartsWith("/") { return .Err(Error(12, "malformed method")) }
+		if ctx.limit < 0 { return .Err(Error(3, "invalid limit")) }
 		for hook in self.interceptors {
 			let st = hook(ctx, path)
 			if st.code != 0 { return .Err(st) }
@@ -225,6 +370,7 @@ def ClientConn {
 						return .Err(e)
 					}
 					ctx.trailers.Clear()
+					ctx.details.Clear()
 					count += 1
 				}
 			}

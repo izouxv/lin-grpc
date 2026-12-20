@@ -24,6 +24,7 @@ pub struct Context {
 	pub metadata: Metadata
 	pub headers: Metadata
 	pub trailers: Metadata
+	pub details: List[struct(String, String)]
 	pub compress: Bool
 	pub limit: I64
 	pub deadline: I64
@@ -39,6 +40,7 @@ def Context {
 			metadata: []
 			headers: []
 			trailers: []
+			details: []
 			compress: false
 			limit: 4194304
 			deadline: 0
@@ -87,20 +89,21 @@ fun Reserved(k: String) -> Bool {
 fun AddMetadata(fields: Metadata, md: Metadata) -> Unit ! Status {
 	for pair in md {
 		let k = pair.0
-		if k == "" || Reserved(k) { return .Err(Error(3, "reserved metadata key")) }
+		if k == "" { return .Err(Error(13, "empty metadata key")) }
+		if Reserved(k) { return .Err(Error(3, "reserved metadata key")) }
 		var i = 0
 		for i < k.Len() {
 			let b = k.ByteAt(i)
 			if !(b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 45 || b == 46 || b == 95) {
-				return .Err(Error(3, "invalid metadata key"))
+				return .Err(Error(13, "invalid metadata key"))
 			}
 			i += 1
 		}
-		let value = if k.EndsWith("-bin") { encoding.Base64Encode(pair.1) } else { pair.1 }
+		let value = if k.EndsWith("-bin") { encoding.Base64Encode(pair.1).Replace("=", "") } else { pair.1 }
 		i = 0
 		for i < value.Len() {
 			if value.ByteAt(i) < 32 || value.ByteAt(i) > 126 {
-				return .Err(Error(3, "invalid metadata value"))
+				return .Err(Error(13, "invalid metadata value"))
 			}
 			i += 1
 		}
@@ -109,12 +112,27 @@ fun AddMetadata(fields: Metadata, md: Metadata) -> Unit ! Status {
 	.Ok(.())
 }
 
+// Both padded and raw standard base64 are legal. The std decoder alone
+// would also ignore everything after the first padding character.
+fun BinaryValue(value: String) -> String ! String {
+	let end = value.IndexOf("=")
+	if end < 0 {
+		if value.Len() % 4 == 1 { return .Err("incomplete base64 group") }
+	} else if value.Len() % 4 != 0 || value.Slice(end, value.Len()) != "=" && value.Slice(end, value.Len()) != "==" {
+		return .Err("invalid base64 padding")
+	}
+	if value.IndexOf(" ") >= 0 || value.IndexOf("\t") >= 0 {
+		return .Err("invalid base64 whitespace")
+	}
+	encoding.Base64Decode(value)
+}
+
 fun ReadMetadata(fields: Metadata, md: Metadata) -> Unit ! Status {
 	for pair in fields {
 		if Reserved(pair.0) { continue }
 		if pair.0.EndsWith("-bin") {
 			for item in pair.1.Split(",") {
-				match encoding.Base64Decode(item.Trim()) {
+				match BinaryValue(item.Trim()) {
 					.Ok(raw) => md.Push(.(pair.0, raw))
 					.Err(_) => {
 						return .Err(Error(13, "invalid binary metadata"))
@@ -129,7 +147,7 @@ fun ReadMetadata(fields: Metadata, md: Metadata) -> Unit ! Status {
 }
 
 fun IsGrpc(typ: String) -> Bool {
-	typ == "application/grpc" || typ == "application/grpc+proto"
+	typ == "application/grpc" || typ.StartsWith("application/grpc+") || typ.StartsWith("application/grpc;")
 }
 
 struct ReadState {
@@ -203,6 +221,19 @@ def Stream {
 		Error(14, "stream closed")
 	}
 
+	pub fun SendHeader(self, md: Metadata) -> Unit ! Status {
+		if !self.server || self.output.started || self.output.ended {
+			return .Err(Error(13, "headers already sent"))
+		}
+		let extra = CopyMetadata(md)
+		let checked: Metadata = []
+		try AddMetadata(checked, extra)
+		for item in extra {
+			self.context.headers.Push(item)
+		}
+		self.Start()
+	}
+
 	fun Start(self) -> Unit ! Status {
 		if self.output.started { return .Ok(.()) }
 		let fields: Metadata = [.(":status", "200"), .("content-type", "application/grpc"), .("grpc-accept-encoding", "gzip")]
@@ -210,7 +241,7 @@ def Stream {
 			fields.Push(.("grpc-encoding", "gzip"))
 		}
 		try AddMetadata(fields, self.context.headers)
-		if !self.wire.Respond(fields) { return .Err(self.Lost()) }
+		if !self.wire.Respond(fields, false) { return .Err(self.Lost()) }
 		self.output.started = true
 		.Ok(.())
 	}
@@ -239,20 +270,36 @@ def Stream {
 	fun Finish(self, st: Status) {
 		if self.output.ended { return }
 		self.output.ended = true
-		if self.Start().Ok() == .None {
-			self.wire.Cancel()
-			return
+		// Avoid committing an empty initial response when the handler
+		// returned only a status. Explicit response headers still commit.
+		var status = st
+		if !self.output.started && self.context.headers.Len() > 0 {
+			if let .Err(e) = self.Start() {
+				status = e
+			}
 		}
 		let fields: Metadata = []
-		var status = st
-		if AddMetadata(fields, self.context.trailers).Ok() == .None {
+		if !self.output.started {
+			fields.Push(.(":status", "200"))
+			fields.Push(.("content-type", "application/grpc"))
+		}
+		let trailers: Metadata = []
+		if AddTrailers(trailers, self.context, status).Ok() == .None {
 			status = Error(13, "invalid trailers")
+		} else {
+			for item in trailers {
+				fields.Push(item)
+			}
 		}
 		fields.Push(.("grpc-status", I64ToString(status.code)))
 		if status.message != "" {
-			fields.Push(.("grpc-message", encoding.UrlEncode(status.message)))
+			fields.Push(.("grpc-message", EncodeMessage(status.message)))
 		}
-		_ = self.wire.End(fields)
+		if self.output.started {
+			_ = self.wire.End(fields)
+		} else {
+			_ = self.wire.Respond(fields, true)
+		}
 	}
 
 	fun ReadPart(self) -> Unit ! Status {
@@ -267,22 +314,7 @@ def Stream {
 		r.offset = 0
 		r.end = p.end
 		if !self.server && p.fields.Len() > 0 {
-			if !r.initial {
-				if Field(p.fields, ":status") != "200" || !IsGrpc(Field(p.fields, "content-type")) {
-					return .Err(Error(13, "invalid gRPC response"))
-				}
-				r.initial = true
-				r.codec = Field(p.fields, "grpc-encoding")
-			}
-			if p.end {
-				try ReadMetadata(p.fields, self.context.trailers)
-				let code = I64.Parse(Field(p.fields, "grpc-status")) ?? 2
-				let msg = Field(p.fields, "grpc-message")
-				r.status = Error(code, encoding.UrlDecode(msg.Replace("+", "%2B")).Ok() ?? msg)
-			} else {
-				self.context.committed.Set(true)
-				try ReadMetadata(p.fields, self.context.headers)
-			}
+			try ResponseHeaders(r, self.context, p.fields, p.end)
 		}
 		.Ok(.())
 	}
@@ -323,7 +355,12 @@ def Stream {
 		if n > self.context.limit { return .Err(Error(8, "message too large")) }
 		let body = try self.Take(n)
 		if flag == 0 { return .Ok(.Some(body)) }
-		if r.codec != "gzip" { return .Err(Error(12, "unsupported compression")) }
+		if r.codec == "" || r.codec == "identity" {
+			return .Err(Error(13, "compressed flag with identity encoding"))
+		}
+		if r.codec != "gzip" {
+			return .Err(Error(if self.server { 12 } else { 13 }, "unsupported compression"))
+		}
 		match gzip.Decompress(body, self.context.limit) {
 			.Ok(v) => .Ok(.Some(v))
 			.Err(e) => .Err(Error(if e == "gzip: message too large" { 8 } else { 13 }, e))
@@ -331,9 +368,18 @@ def Stream {
 	}
 
 	pub fun Recv(self) -> ?String ! Status {
+		let r = self.input
+		if r.end && r.offset == r.pending.Len() && r.status.code != 0 {
+			return .Err(r.status)
+		}
 		match self.ReadMessage() {
 			.Ok(v) => .Ok(v)
 			.Err(e) => {
+				// A terminal read error is sticky, including framing failures.
+				r.pending = ""
+				r.offset = 0
+				r.end = true
+				r.status = e
 				if !self.server {
 					self.wire.Cancel()
 				}
@@ -349,4 +395,110 @@ def Stream {
 		}
 		.Err(Error(13, "expected exactly one message"))
 	}
+}
+
+// grpc-message preserves visible ASCII including spaces and literal plus.
+// Like grpc-go, replace each malformed UTF-8 byte with U+FFFD.
+fun EncodeMessage(msg: String) -> String {
+	let out = StringBuilder.New()
+	let hex = "0123456789ABCDEF"
+	var i = 0
+	for i < msg.Len() {
+		let b = msg.ByteAt(i)
+		if b >= 32 && b <= 126 && b != 37 {
+			out.AppendByte(b)
+			i += 1
+			continue
+		}
+		let width = if b < 128 {
+			1
+		} else if b < 224 {
+			2
+		} else if b < 240 {
+			3
+		} else {
+			4
+		}
+		if width > 1 && (i + width > msg.Len() || !msg.Slice(i, i + width).IsValidUtf8()) {
+			out.Append("%EF%BF%BD")
+			i += 1
+			continue
+		}
+		let end = i + width
+		for i < end {
+			let byte = msg.ByteAt(i) as I64
+			out.AppendByte(37)
+			out.AppendByte(hex.ByteAt(byte / 16))
+			out.AppendByte(hex.ByteAt(byte % 16))
+			i += 1
+		}
+	}
+	out.Build()
+}
+
+fun DecodeMessage(msg: String) -> String {
+	if msg.IndexOf("%") < 0 { return msg }
+	let out = StringBuilder.New()
+	var i = 0
+	for i < msg.Len() {
+		if msg.ByteAt(i) == 37 && i + 2 < msg.Len() {
+			if let .Ok(decoded) = encoding.UrlDecode(msg.Slice(i, i + 3)) {
+				out.Append(decoded)
+				i += 3
+				continue
+			}
+		}
+		out.AppendByte(msg.ByteAt(i))
+		i += 1
+	}
+	out.Build()
+}
+
+fun ResponseHeaders(r: ^ReadState, ctx: Context, fields: Metadata, end: Bool) -> Unit ! Status {
+	if !r.initial {
+		let http = Field(fields, ":status")
+		if http.Len() != 3 || I64.Parse(http) ?? 0 < 100 {
+			return .Err(Error(13, "invalid HTTP status"))
+		}
+		if !IsGrpc(Field(fields, "content-type")) {
+			let code = match http {
+				"400" => 13
+				"401" => 16
+				"403" => 7
+				"404" => 12
+				"429" => 14
+				"502" => 14
+				"503" => 14
+				"504" => 14
+				_ => 2
+			}
+			return .Err(Error(code, "unexpected HTTP response " + http))
+		}
+		r.initial = true
+		r.codec = Field(fields, "grpc-encoding")
+	} else if !end {
+		return .Err(Error(13, "expected final trailers"))
+	}
+	for pair in fields {
+		if (pair.0 == "grpc-status-details-bin" || pair.0 == "grpc-tags-bin" || pair.0 == "grpc-trace-bin") && BinaryValue(pair.1).Ok() == .None {
+			return .Err(Error(13, "invalid binary metadata"))
+		}
+	}
+	if end {
+		try ReadMetadata(fields, ctx.trailers)
+		for pair in fields {
+			if pair.0 == "grpc-status-details-bin" {
+				if let .Ok(data) = BinaryValue(pair.1) {
+					ctx.trailers.Push(.(pair.0, data))
+				}
+			}
+		}
+		let code = I64.Parse(Field(fields, "grpc-status")) ?? 2
+		let msg = Field(fields, "grpc-message")
+		r.status = ReadStatus(ctx, Error(code, DecodeMessage(msg)))
+	} else {
+		ctx.committed.Set(true)
+		try ReadMetadata(fields, ctx.headers)
+	}
+	.Ok(.())
 }

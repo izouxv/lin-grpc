@@ -56,3 +56,6 @@ fun nghttp2_submit_rst_stream(session: USize, flags: U8, id: I32, code: U32) -> 
 
 @Extern("nghttp2_submit_goaway", lib: "libnghttp2.so.14")
 fun nghttp2_submit_goaway(session: USize, flags: U8, last: I32, code: U32, debug: USize, n: USize) -> I32
+
+@Extern("nghttp2_submit_ping", lib: "libnghttp2.so.14")
+fun nghttp2_submit_ping(session: USize, flags: U8, opaque: USize) -> I32

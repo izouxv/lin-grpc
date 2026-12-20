@@ -1,0 +1,153 @@
+import std.strings
+import std.encoding
+
+pub fun JoinMetadata(groups: List[Metadata]) -> Metadata {
+	let result: Metadata = []
+	for md in groups {
+		for item in md {
+			result.Push(.(item.0.ToLower(), item.1))
+		}
+	}
+	result
+}
+
+pub fun CopyMetadata(md: Metadata) -> Metadata {
+	JoinMetadata([md])
+}
+
+pub fun GetMetadata(md: Metadata, key: String) -> List[String] {
+	let name = key.ToLower()
+	let values: List[String] = []
+	for item in md {
+		if item.0.ToLower() == name {
+			values.Push(item.1)
+		}
+	}
+	values
+}
+
+pub fun AppendMetadata(md: Metadata, key: String, values: List[String]) {
+	let name = key.ToLower()
+	for value in values {
+		md.Push(.(name, value))
+	}
+}
+
+pub fun DeleteMetadata(md: Metadata, key: String) {
+	let name = key.ToLower()
+	let old = CopyMetadata(md)
+	md.Clear()
+	for item in old {
+		if item.0 != name {
+			md.Push(item)
+		}
+	}
+}
+
+pub fun SetMetadata(md: Metadata, key: String, values: List[String]) {
+	if values.Len() == 0 { return }
+	DeleteMetadata(md, key)
+	AppendMetadata(md, key, values)
+}
+
+// A detail is (google.protobuf.Any.type_url, serialized value).
+// Keeping the list on Context preserves existing two-field Status literals.
+def Context {
+	pub fun SetDetails(self, status: Status, details: List[struct(String, String)]) -> Unit ! Status {
+		if status.code == 0 { return .Err(Error(3, "OK cannot have error details")) }
+		let copy: List[struct(String, String)] = []
+		for d in details {
+			if !d.0.IsValidUtf8() { return .Err(Error(3, "invalid Any type URL")) }
+			copy.Push(d)
+		}
+		self.details.Clear()
+		for d in copy {
+			self.details.Push(d)
+		}
+		.Ok(.())
+	}
+}
+
+fun StatusBytes(st: Status, details: List[struct(String, String)]) -> String {
+	let buf = StringBuilder.New()
+	buf.AppendByte(8)
+	WriteNumber(buf, st.code)
+	if st.message != "" {
+		buf.Append(BytesField(2, st.message))
+	}
+	for d in details {
+		let url = if d.0 == "" { "" } else { BytesField(1, d.0) }
+		let value = if d.1 == "" { "" } else { BytesField(2, d.1) }
+		buf.Append(BytesField(3, url + value))
+	}
+	buf.Build()
+}
+
+fun ParseStatus(data: String, details: List[struct(String, String)]) -> Status ! Status {
+	var req = Request{ data: data; pos: 0 }
+	var code = 0
+	var message = ""
+	for req.pos < data.Len() {
+		let tag = try req.Number()
+		if tag < 8 { return .Err(Error(13, "bad status tag")) }
+		if tag & 7 == 0 {
+			let value = try req.Number()
+			if tag == 8 {
+				code = value
+			}
+			continue
+		}
+		if tag & 7 != 2 { return .Err(Error(13, "unexpected wire type")) }
+		let n = try req.Number()
+		if n > data.Len() - req.pos { return .Err(Error(13, "truncated status")) }
+		let raw = data.Slice(req.pos, req.pos + n)
+		req.pos += n
+		if tag == 18 {
+			if !raw.IsValidUtf8() { return .Err(Error(13, "invalid status message")) }
+			message = raw
+		}
+		if tag == 26 {
+			var any = Request{ data: raw; pos: 0 }
+			let fields = try any.Fields()
+			let url = fields.GetOr(1, "")
+			if !url.IsValidUtf8() { return .Err(Error(13, "invalid type URL")) }
+			details.Push(.(url, fields.GetOr(2, "")))
+		}
+	}
+	.Ok(Error(code, message))
+}
+
+fun ReadStatus(ctx: Context, st: Status) -> Status {
+	let values = GetMetadata(ctx.trailers, "grpc-status-details-bin")
+	if values.Len() != 1 { return st }
+	let details: List[struct(String, String)] = []
+	if let .Ok(parsed) = ParseStatus(values[0], details) {
+		if parsed.code != st.code {
+			return Error(13, "grpc-status-details-bin mismatch")
+		}
+		for d in details {
+			ctx.details.Push(d)
+		}
+		return parsed
+	}
+	st
+}
+
+fun AddTrailers(fields: Metadata, ctx: Context, st: Status) -> Unit ! Status {
+	let md: Metadata = []
+	let rich = st.code > 0 && ctx.details.Len() > 0
+	for item in ctx.trailers {
+		if item.0 == "grpc-status-details-bin" {
+			if !rich {
+				fields.Push(.(item.0, encoding.Base64Encode(item.1).Replace("=", "")))
+			}
+		} else {
+			md.Push(item)
+		}
+	}
+	try AddMetadata(fields, md)
+	if rich && st.message.IsValidUtf8() {
+		fields.Push(.("grpc-status-details-bin", encoding.Base64Encode(StatusBytes(st, ctx.details)).Replace("=", "")))
+	}
+	.Ok(.())
+}

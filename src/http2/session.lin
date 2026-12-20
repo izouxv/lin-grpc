@@ -22,15 +22,17 @@ struct Pipe {
 enum Op {
 	Packet(String)
 	Start(^Pipe, Fields)
-	Headers(I32, Fields)
+	Headers(I32, Fields, Bool)
 	Data(I32, String)
 	End(I32, Fields)
 	Reset(I32)
+	Tick
 	Drain
 	Stop
 }
 
 internal struct Session {
+	ready: Mutex[Bool]
 	draining: Mutex[Bool]
 	ops: Channel[Op]
 	done: Channel[I64]
@@ -54,6 +56,7 @@ struct Flow {
 }
 
 struct Owner {
+	timers: ^Timers
 	server: Bool
 	dispatch: (Wire) -> Unit
 	link: Session
@@ -104,6 +107,10 @@ fun Wake(link: Session, op: Op) -> Bool {
 }
 
 def Session {
+	internal fun Ready(self) -> Bool {
+		self.ready.Get() && !self.Closed() && !self.Draining()
+	}
+
 	internal fun Draining(self) -> Bool {
 		self.draining.Get()
 	}
@@ -170,8 +177,8 @@ def Wire {
 		}
 	}
 
-	internal fun Respond(self, fields: Fields) -> Bool {
-		!self.Closed() && Wake(self.session, .Headers(self.id, fields))
+	internal fun Respond(self, fields: Fields, end: Bool) -> Bool {
+		!self.Closed() && Wake(self.session, .Headers(self.id, fields, end))
 	}
 
 	internal fun Send(self, data: String) -> Bool {
@@ -233,6 +240,16 @@ fun MuxFrame(h: USize, frame: *FrameHeader, user: U64) -> I32 {
 		}
 	}
 	let hd = unsafe frame[0]
+	if x.timers.config.intervalMillis > 0 {
+		x.timers.lastRead = x.timers.start.Elapsed().AsMillis()
+		x.timers.ping = -1
+	}
+	if hd.kind == 6 && hd.flags & 1 == 0 && x.timers.enforce {
+		CheckPing(x, h)
+	}
+	if hd.kind == 4 && hd.flags & 1 == 0 {
+		x.link.ready.Set(true)
+	}
 	if hd.kind == 7 {
 		x.link.draining.Set(true)
 		return 0
@@ -296,6 +313,9 @@ fun MuxClose(h: USize, id: I32, code: U32, user: U64) -> I32 {
 		}
 		FinishPipe(f.pipe, why)
 		_ = x.flows.Delete(id)
+		if x.flows.Len() == 0 && x.timers.config.maxIdleMillis > 0 {
+			x.timers.idle = x.timers.start.Elapsed().AsMillis()
+		}
 	}
 	0
 }
@@ -326,7 +346,7 @@ fun MuxProvider(h: USize, id: I32, buf: *U8, n: USize, flags: *U32, source: USiz
 			unsafe { // EOF | NO_END_STREAM, trailers carry END_STREAM.
 				flags[0] = 3
 			}
-			if SubmitFields(h, id, f.trailers, true) != 0 { return -902 }
+			if SubmitFields(h, id, f.trailers, true, true) != 0 { return -902 }
 		}
 		return 0
 	}
@@ -344,7 +364,7 @@ fun MuxProvider(h: USize, id: I32, buf: *U8, n: USize, flags: *U32, source: USiz
 	take as ISize
 }
 
-fun SubmitFields(h: USize, id: I32, fields: Fields, trailers: Bool) -> I32 {
+fun SubmitFields(h: USize, id: I32, fields: Fields, trailers: Bool, end: Bool) -> I32 {
 	unsafe {
 		let headers = ffi.AllocBytes(SizeOf[Header]() * fields.Len()) as *Header
 		defer {
@@ -372,12 +392,15 @@ fun SubmitFields(h: USize, id: I32, fields: Fields, trailers: Bool) -> I32 {
 		let size = fields.Len() as USize
 		if trailers { return nghttp2_submit_trailer(h, id, headers, size) }
 		if id == 0 { return nghttp2_submit_request(h, 0, headers, size, ptr, 0) }
-		return nghttp2_submit_response(h, id, headers, size, ptr)
+		return nghttp2_submit_response(h, id, headers, size, if end { 0 as USize } else { ptr })
 	}
 }
 
 fun Process(x: ^Owner, h: USize, op: Op, secure: ?tls.Stream) -> Bool {
 	match op {
+		.Tick => {
+			return Tick(x, h)
+		}
 		.Stop => {
 			return false
 		}
@@ -406,7 +429,7 @@ fun Process(x: ^Owner, h: USize, op: Op, secure: ?tls.Stream) -> Bool {
 			if x.link.Draining() {
 				FinishPipe(p, "http2: draining")
 			} else {
-				let id = SubmitFields(h, 0, fields, false)
+				let id = SubmitFields(h, 0, fields, false, false)
 				if id <= 0 {
 					FinishPipe(p, "http2: refused")
 				} else {
@@ -415,14 +438,16 @@ fun Process(x: ^Owner, h: USize, op: Op, secure: ?tls.Stream) -> Bool {
 				}
 			}
 		}
-		.Headers(id, fields) => {
-			if x.flows.Has(id) && SubmitFields(h, id, fields, false) != 0 {
+		.Headers(id, fields, end) => {
+			x.timers.sent = true
+			if x.flows.Has(id) && SubmitFields(h, id, fields, false, end) != 0 {
 				unsafe {
 					_ = nghttp2_submit_rst_stream(h, 0, id, 2)
 				}
 			}
 		}
 		.Data(id, bytes) => {
+			x.timers.sent = true
 			if let .Some(f) = x.flows.Get(id) {
 				if f.ending || f.pending != "" { return false }
 				f.pending = bytes
@@ -523,7 +548,9 @@ fun RunSession(x: ^Owner, tcp: net.TcpStream, secure: ?tls.Stream) {
 			if !Wake(link, .Packet(input)) { break }
 		}
 	}
+	Schedule(link, x.timers.config)
 	for DrainOutput(h, tcp, secure) {
+		if x.timers.abort { break }
 		if x.link.Draining() && x.flows.Len() == 0 { break }
 		if let .Some(conn) = secure {
 			if conn.ReceivedClose() { break }
@@ -534,13 +561,15 @@ fun RunSession(x: ^Owner, tcp: net.TcpStream, secure: ?tls.Stream) {
 	}
 }
 
-fun Launch(server: Bool, tcp: net.TcpStream, secure: ?tls.Stream, dispatch: (Wire) -> Unit) -> Session {
+fun Launch(server: Bool, tcp: net.TcpStream, secure: ?tls.Stream, dispatch: (Wire) -> Unit, keepalive: Keepalive) -> Session {
 	let link = Session{
+		ready: Mutex[Bool].New(false)
 		draining: Mutex[Bool].New(false)
 		ops: Channel[Op].New(32)
 		done: Channel[I64].New(1)
 	}
 	let owner = box Owner{
+		timers: NewTimers(keepalive, server)
 		server: server
 		dispatch: dispatch
 		link: link
@@ -551,27 +580,27 @@ fun Launch(server: Bool, tcp: net.TcpStream, secure: ?tls.Stream, dispatch: (Wir
 	link
 }
 
-internal fun Dial(host: String, port: I64, ca: String, plain: Bool, deadline: I64) -> Session ! String {
+internal fun Dial(host: String, port: I64, ca: String, plain: Bool, deadline: I64, keepalive: Keepalive) -> Session ! String {
 	let ignore = (w: Wire) => { w.Cancel() }
 	if plain {
 		let ip = try net.ResolveHost(host)
 		let socket = try net.TcpStream.Connect(ip, port)
-		return .Ok(Launch(false, socket, .None, ignore))
+		return .Ok(Launch(false, socket, .None, ignore, keepalive))
 	}
 	let secure = try tls.ConnectUntil(host, port, ca, ["h2"], deadline)
 	if secure.NegotiatedProtocol() != "h2" {
 		secure.Close()
 		return .Err("http2: h2 required")
 	}
-	.Ok(Launch(false, secure.Transport(), .Some(secure), ignore))
+	.Ok(Launch(false, secure.Transport(), .Some(secure), ignore, keepalive))
 }
 
-internal fun Accept(tcp: net.TcpStream, cert: String, key: String, plain: Bool, dispatch: (Wire) -> Unit) -> Session ! String {
-	if plain { return .Ok(Launch(true, tcp, .None, dispatch)) }
+internal fun Accept(tcp: net.TcpStream, cert: String, key: String, plain: Bool, dispatch: (Wire) -> Unit, keepalive: Keepalive) -> Session ! String {
+	if plain { return .Ok(Launch(true, tcp, .None, dispatch, keepalive)) }
 	let secure = try tls.Accept(tcp, cert, key, ["h2"])
 	if secure.NegotiatedProtocol() != "h2" {
 		secure.Close()
 		return .Err("http2: h2 required")
 	}
-	.Ok(Launch(true, secure.Transport(), .Some(secure), dispatch))
+	.Ok(Launch(true, secure.Transport(), .Some(secure), dispatch, keepalive))
 }

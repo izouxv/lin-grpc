@@ -87,11 +87,17 @@ def Server {
 		}
 		if s.path.EndsWith("/List") {
 			let out = StringBuilder.New()
+			let full = box false
 			self.health.With((values) => {
+				if (*values).Len() > 100 {
+					*full = true
+					return
+				}
 				for name, code in *values {
 					out.Append(BytesField(1, BytesField(1, name) + BytesField(2, HealthValue(code))))
 				}
 			})
+			if *full { return Error(8, "server health list exceeds maximum capacity: 100") }
 			if let .Err(e) = s.Send(out.Build()) {
 				return e
 			}

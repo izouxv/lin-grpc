@@ -1,0 +1,143 @@
+// All timers use a monotonic clock. Only the session owner reads or writes
+// per-connection counters and calls nghttp2.
+import std.time
+
+pub struct Keepalive {
+	pub intervalMillis: I64
+	pub timeoutMillis: I64
+	pub permitWithoutStream: Bool
+	pub minTimeMillis: I64
+	pub maxIdleMillis: I64
+	pub maxAgeMillis: I64
+	pub graceMillis: I64
+}
+
+def Keepalive {
+	internal fun Disabled() -> Keepalive {
+		Keepalive{
+			intervalMillis: 0
+			timeoutMillis: 0
+			permitWithoutStream: false
+			minTimeMillis: 0
+			maxIdleMillis: 0
+			maxAgeMillis: 0
+			graceMillis: 0
+		}
+	}
+}
+
+struct Timers {
+	config: Keepalive
+	start: time.Instant
+	lastRead: I64
+	ping: I64
+	lastPing: I64
+	strikes: I64
+	sent: Bool
+	idle: I64
+	aged: I64
+	enforce: Bool
+	abort: Bool
+}
+
+fun NewTimers(config: Keepalive, server: Bool) -> ^Timers {
+	var k = config
+	let minimum = if server { 1000 } else { 10000 }
+	if k.intervalMillis > 0 && k.intervalMillis < minimum {
+		k.intervalMillis = minimum
+	}
+	if k.timeoutMillis <= 0 {
+		k.timeoutMillis = 20000
+	}
+	let enforce = server && (k.minTimeMillis > 0 || k.intervalMillis > 0 || k.permitWithoutStream || k.maxIdleMillis > 0 || k.maxAgeMillis > 0)
+	if k.minTimeMillis <= 0 {
+		k.minTimeMillis = 300000
+	}
+	if !server {
+		k.maxIdleMillis = 0
+		k.maxAgeMillis = 0
+	}
+	box Timers{
+		config: k
+		start: time.Instant.Now()
+		lastRead: 0
+		ping: -1
+		lastPing: -1
+		strikes: 0
+		sent: false
+		idle: 0
+		aged: -1
+		enforce: enforce
+		abort: false
+	}
+}
+
+fun GoAway(x: ^Owner, h: USize, code: U32, reason: String) -> Bool {
+	x.link.draining.Set(true)
+	let rc = fixed (reason) { unsafe nghttp2_submit_goaway(h, 0, x.last, code, reason.AsPtr() as USize, reason.Len() as USize) }
+	rc == 0
+}
+
+fun CheckPing(x: ^Owner, h: USize) {
+	let t = x.timers
+	let now = t.start.Elapsed().AsMillis()
+	let minTime = if x.flows.Len() == 0 && !t.config.permitWithoutStream { 7200000 } else { t.config.minTimeMillis }
+	if t.sent {
+		t.strikes = 0
+		t.sent = false
+	} else if t.lastPing >= 0 && now - t.lastPing < minTime {
+		t.strikes += 1
+	}
+	t.lastPing = now
+	if t.strikes > 2 && !t.abort {
+		_ = GoAway(x, h, 11, "too_many_pings")
+		t.abort = true
+	}
+}
+
+fun Tick(x: ^Owner, h: USize) -> Bool {
+	let t = x.timers
+	let k = t.config
+	let now = t.start.Elapsed().AsMillis()
+	if t.aged >= 0 && k.graceMillis > 0 && now - t.aged >= k.graceMillis {
+		return false
+	}
+	if !x.link.Draining() {
+		if k.maxAgeMillis > 0 && now >= k.maxAgeMillis {
+			t.aged = now
+			return GoAway(x, h, 0, "max_age")
+		}
+		if k.maxIdleMillis > 0 && x.flows.Len() == 0 && now - t.idle >= k.maxIdleMillis {
+			return GoAway(x, h, 0, "max_idle")
+		}
+	}
+	if k.intervalMillis <= 0 { return true }
+	if t.ping >= 0 { return now - t.ping < k.timeoutMillis }
+	if !x.server && !k.permitWithoutStream && x.flows.Len() == 0 { return true }
+	if now - t.lastRead >= k.intervalMillis {
+		t.ping = now
+		// nghttp2 copies eight zero bytes for a NULL opaque_data argument.
+		let rc = unsafe nghttp2_submit_ping(h, 0, 0)
+		return rc == 0
+	}
+	true
+}
+
+fun Schedule(link: Session, k: Keepalive) {
+	if k.intervalMillis <= 0 && k.maxIdleMillis <= 0 && k.maxAgeMillis <= 0 {
+		return
+	}
+	var delay = 250
+	for ms in [k.intervalMillis, k.timeoutMillis, k.maxIdleMillis, k.maxAgeMillis, k.graceMillis] {
+		if ms > 0 && ms / 4 < delay {
+			delay = ms / 4
+		}
+	}
+	let period = if delay < 1 { 1 } else { delay }
+	_ = spawn {
+		for !link.Closed() {
+			time.SleepMillis(period)
+			if !Wake(link, .Tick) { break }
+		}
+	}
+}
