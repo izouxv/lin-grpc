@@ -116,6 +116,19 @@ python3 -m grpc_tools.protoc -Itests/proto --python_out=.lin/py --grpc_python_ou
 PYTHONPATH=.lin/py python3 tests/grpc_test.py ./grpcpeer /path/to/test-cert.pem /path/to/test-key.pem
 ```
 
+### Lin-to-Lin Echo
+
+[The Echo test](tests/interop/echo.lin) starts a Lin server on an ephemeral loopback port and calls it with the generated Lin client over TLS and h2c. Each run checks empty and binary messages, gzip and a final uncompressed call on the same client. No Go peer is required.
+
+Generate the bindings in a fresh `src/testpb` directory or reuse the bindings from the grpc-go check below. Use a trusted test certificate valid for 127.0.0.1 and its matching key.
+
+```sh
+mkdir -p src/testpb .lin
+protoc -Itests/interop --plugin=protoc-gen-lin=tools/protoc-gen-lin --lin_out=src/testpb rpc.proto
+lin build tests/interop/echo.lin -o .lin/lin-echo
+CERT=/path/to/test-cert.pem KEY=/path/to/test-key.pem .lin/lin-echo
+```
+
 ### grpc-go v1.86.0 interop
 
 Use Go 1.26 or later, protoc, protoc-gen-go and protoc-gen-go-grpc for the test peer. Generate all the Lin test schemas in a single invocation in a fresh `src/testpb` directory. Set `CERT` and `KEY` to paths of a test certificate valid for 127.0.0.1 and its matching key.

@@ -1,0 +1,94 @@
+// Real loopback RPCs between the generated Lin client and Lin server.
+import tls.grpc
+import tls.testpb
+import std.net
+import std.os
+import std.strings
+
+fun Echo(call: testpb.TransferEchoServer) -> grpc.Status {
+	let request = match call.Recv() {
+		.Ok(v) => v
+		.Err(e) => {
+			return e
+		}
+	}
+	let codec = if call.stream.context.compress { "gzip" } else { "identity" }
+	call.stream.context.trailers.Push(.("echo-codec", codec))
+	if let .Err(e) = call.Send(request) {
+		return e
+	}
+	grpc.OK()
+}
+
+fun Check(client: testpb.TransferClient, data: String, compress: Bool) -> Unit ! String {
+	var ctx = grpc.Context.New()
+	ctx.TimeoutMillis(5000)
+	ctx.compress = compress
+	let reply = match client.Echo(ctx, testpb.Chunk{ data: data }) {
+		.Ok(v) => v
+		.Err(e) => {
+			return .Err("Echo RPC failed (" + I64ToString(e.code) + ") " + e.message)
+		}
+	}
+	if reply.data != data { return .Err("Echo payload mismatch") }
+	let expected = if compress { "gzip" } else { "identity" }
+	for item in ctx.trailers {
+		if item.0 == "echo-codec" && item.1 == expected { return .Ok(.()) }
+	}
+	.Err("Missing Echo trailer for " + expected)
+}
+
+fun Run(cert: String, key: String, plain: Bool) -> Unit ! String {
+	var server = grpc.Server.New(cert, key)
+	server.plain = plain
+	testpb.RegisterTransferEcho(server, Echo)
+	let listener = try net.TcpListener.Listen("127.0.0.1", 0)
+	let port = listener.Port()
+	let finished = Channel[String].New(1)
+	_ = spawn {
+		let result = match server.Serve(listener) {
+			.Ok(_) => ""
+			.Err(e) => e
+		}
+		_ = finished <- result
+	}
+	var conn = grpc.ClientConn.New("127.0.0.1", port, cert)
+	conn.plain = plain
+	let client = testpb.TransferClient{ conn: conn }
+	let buf = StringBuilder.New()
+	buf.AppendByte(0)
+	buf.AppendByte(255)
+	buf.Append("你好".Repeat(12000))
+	let payload = buf.Build()
+	let result = RoundTrip(client, payload)
+	conn.Close()
+	server.GracefulStop()
+	let serverError = <-finished ?? "missing server result"
+	if serverError != "" { return .Err(serverError) }
+	result
+}
+
+fun RoundTrip(client: testpb.TransferClient, payload: String) -> Unit ! String {
+	try Check(client, "", false)
+	try Check(client, payload, false)
+	try Check(client, payload, true)
+	Check(client, "after gzip", false)
+}
+
+pub fun Main() -> I64 {
+	let cert = os.Env("CERT")
+	let key = os.Env("KEY")
+	if cert == "" || key == "" {
+		Println("Set CERT and KEY for the loopback TLS test")
+		return 2
+	}
+	for plain in [false, true] {
+		let mode = if plain { "h2c" } else { "TLS" }
+		if let .Err(e) = Run(cert, key, plain) {
+			Println("FAIL " + mode + " " + e)
+			return 1
+		}
+		Println("PASS Lin -> Lin Echo " + mode + " (empty, binary, gzip, identity after gzip)")
+	}
+	0
+}
