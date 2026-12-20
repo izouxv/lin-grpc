@@ -11,6 +11,57 @@ This repository provides a gRPC client and server over HTTP/2. It includes TLS a
 - [Connection state and keepalive](#connection-state-and-keepalive), runtime address updates, `pick_first`, `round_robin`, opt-in unary retries and graceful server shutdown.
 - Optional health checks, reflection and server-side ORCA reports. Go is used for interoperability testing and is not a runtime dependency.
 
+## Echo server and client
+
+Install the [runtime dependencies](#runtime-dependencies) and save both files in the repository root. This local demo uses cleartext HTTP/2 (h2c) on loopback and sends raw bytes, so it needs no certificates or `protoc`.
+
+**Server** · `server.lin`
+
+```lin
+import std.net
+import tls.grpc
+
+fun Echo(s: grpc.Stream) -> grpc.Status {
+    let data = match s.One() {
+        .Ok(v) => v
+        .Err(e) => { return e }
+    }
+    if let .Err(e) = s.Send(data) { return e }
+    grpc.OK()
+}
+
+pub fun Main() {
+    var server = grpc.Server.New("", "")
+    server.plain = true
+    server.Register("/demo.Echo/Say", Echo)
+    match net.TcpListener.Listen("127.0.0.1", 50051) {
+        .Ok(listener) => {
+            Println("Listening on 127.0.0.1:50051")
+            if let .Err(e) = server.Serve(listener) { Println(e) }
+        }
+        .Err(e) => Println(e)
+    }
+}
+```
+
+**Client** · `client.lin`
+
+```lin
+import tls.grpc
+
+pub fun Main() {
+    var conn = grpc.ClientConn.New("127.0.0.1", 50051, "")
+    conn.plain = true
+    defer { conn.Close() }
+    match conn.Invoke(grpc.Context.New(), "/demo.Echo/Say", "hello") {
+        .Ok(reply) => Println(reply)
+        .Err(e) => Println(e.message)
+    }
+}
+```
+
+Run `lin run server.lin` in one terminal. Once it starts listening, run `lin run client.lin` in another. The client prints `hello`. Press Ctrl+C in the server terminal to stop it.
+
 ## Current limitations
 
 - **Transport and authentication.** Connections use IPv4 TCP. TLS clients verify the server, including its name or IP address. Mutual TLS and IPv6 are unsupported. Cleartext mode requires explicit HTTP/2 prior knowledge (h2c) on both peers. There is no HTTP/1.1 upgrade path.
