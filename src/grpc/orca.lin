@@ -1,0 +1,97 @@
+//! ORCA v3 reports are serialized OrcaLoadReport messages, never base64 text.
+import std.time
+
+const OrcaMethod: String = "/xds.service.orca.v3.OpenRcaService/StreamCoreMetrics"
+
+def Stream {
+	/// Set a per-RPC load report before returning from a server handler.
+	pub fun SetORCAReport(self, report: String) {
+		let key = "endpoint-load-metrics-bin"
+		let md = self.context.trailers
+		var i = 0
+		for i < md.Len() {
+			if md[i].0 == key {
+				md[i] = .(key, report)
+				return
+			}
+			i += 1
+		}
+		md.Push(.(key, report))
+	}
+}
+
+// OrcaLoadReportRequest.report_interval is a google.protobuf.Duration.
+// The interop server uses a one-second minimum. Never wrap a large duration.
+fun OrcaInterval(data: String) -> I64 ! Status {
+	var request = Request{ data: data; pos: 0 }
+	let fields = try request.Fields()
+	var d = Request{ data: fields.GetOr(1, ""); pos: 0 }
+	var seconds = 0
+	var nanos = 0
+	for d.pos < d.data.Len() {
+		let tag = try d.Number()
+		if tag != 8 && tag != 16 {
+			return .Err(Error(3, "invalid ORCA duration field"))
+		}
+		var shift = 0
+		var value = 0
+		for {
+			if d.pos >= d.data.Len() || shift > 63 {
+				return .Err(Error(3, "invalid ORCA duration"))
+			}
+			let b = d.data.ByteAt(d.pos) as I64
+			d.pos += 1
+			if shift == 63 && b > 1 { return .Err(Error(3, "invalid ORCA duration")) }
+			value = value | (b & 127) << shift
+			if b < 128 { break }
+			shift += 7
+		}
+		if tag == 8 {
+			seconds = value
+		} else {
+			nanos = value
+		}
+	}
+	if nanos <= -1000000000 || nanos >= 1000000000 || seconds > 0 && nanos < 0 || seconds < 0 && nanos > 0 {
+		return .Err(Error(3, "invalid ORCA duration"))
+	}
+	if seconds < 1 { return .Ok(1000000000) }
+	if seconds > (9223372036854775807 - nanos) / 1000000000 {
+		return .Ok(9223372036854775807)
+	}
+	.Ok(seconds * 1000000000 + nanos)
+}
+
+def Server {
+	/// Register before Serve. The provider must be safe for concurrent subscribers.
+	pub fun EnableORCA(self, report: () -> String) {
+		self.Register(OrcaMethod, (s: Stream) => self.OrcaCall(s, report))
+	}
+
+	fun OrcaCall(self, s: Stream, report: () -> String) -> Status {
+		let req = match s.One() {
+			.Ok(v) => v
+			.Err(e) => {
+				return e
+			}
+		}
+		let interval = match OrcaInterval(req) {
+			.Ok(v) => v
+			.Err(e) => {
+				return e
+			}
+		}
+		for !s.Done() && !self.stopped.Get() {
+			let start = time.NowNanos()
+			if let .Err(e) = s.Send(report()) {
+				return e
+			}
+			for !s.Done() && !self.stopped.Get() {
+				let left = interval - (time.NowNanos() - start)
+				if left <= 0 { break }
+				time.SleepNanos(if left < 25000000 { left } else { 25000000 })
+			}
+		}
+		OK()
+	}
+}

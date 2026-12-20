@@ -1,6 +1,7 @@
 @file:When(BuildTarget.IS_TEST)
 
 import std.testing
+import std.strings
 import std.time
 import tls.grpc.gzip
 
@@ -36,4 +37,23 @@ fun TestCallOptions(t: ^testing.Test) {
 	t.Assert(ReadMetadata(fields, md).Ok() != .None)
 	t.Equal(md.Len(), 3)
 	t.Equal(md[2].1, "你好")
+}
+
+@Test
+fun TestORCAOptions(t: ^testing.Test) {
+	let s = Server.New("", "")
+	t.Assert(!s.methods.Has(OrcaMethod))
+	s.EnableORCA(() => "")
+	t.Assert(s.methods.Has(OrcaMethod))
+	t.Equal(OrcaInterval("").Ok() ?? 0, 1000000000)
+	let duration = StringBuilder.New()
+	WriteNumber(duration, 8)
+	WriteNumber(duration, 2)
+	WriteNumber(duration, 16)
+	WriteNumber(duration, 500000000)
+	t.Equal(OrcaInterval(BytesField(1, duration.Build())).Ok() ?? 0, 2500000000)
+	let bad = StringBuilder.New()
+	bad.AppendByte(8)
+	bad.AppendByte(128)
+	t.Assert(OrcaInterval(BytesField(1, bad.Build())).Ok() == .None)
 }

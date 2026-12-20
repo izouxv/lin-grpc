@@ -1,0 +1,58 @@
+import std.ffi
+import std.net
+
+@When(BuildTarget.OS == .Windows)
+internal fun SendTCP(tcp: net.TcpStream, data: String) -> I64 ! String {
+	tcp.Send(data)
+}
+
+@When(BuildTarget.IS_UNIX)
+@Extern("send")
+fun socket_send(fd: I32, data: *U8, size: USize, flags: I32) -> ISize
+
+@When(BuildTarget.IS_UNIX)
+@Extern("lin_netpoll_unix_arm")
+fun send_arm(pd: *ffi.CVoid, write: I64)
+
+@When(BuildTarget.IS_UNIX)
+@Extern("lin_netpoll_unix_wait")
+fun send_wait(pd: *ffi.CVoid, write: I64, timeout: I64) -> I64
+
+@When(BuildTarget.OS == .MacOS)
+@Extern("__error", lib: "c")
+fun send_errno() -> *I32
+
+@When(BuildTarget.OS == .Linux)
+@Extern("__errno_location", lib: "c")
+fun send_errno() -> *I32
+
+// Lin 0.16.1 TcpStream.Send uses send(..., 0). Keep its netpoll and timeout
+// semantics but suppress SIGPIPE on this write only. Resolve offsets at build time.
+@When(BuildTarget.IS_UNIX)
+internal fun SendTCP(tcp: net.TcpStream, data: String) -> I64 ! String {
+	if data.Len() == 0 { return .Ok(0) }
+	var stream = tcp
+	unsafe {
+		let base = &stream as USize
+		let fd = *((base + OffsetOf[net.TcpStream]("handle") as USize) as *I64)
+		let poll = *((base + OffsetOf[net.TcpStream]("pollDesc") as USize) as *?*ffi.CVoid)
+		let timeout = *((base + OffsetOf[net.TcpStream]("writeTimeoutNs") as USize) as *I64)
+		let pd = match poll {
+			.Some(v) => v
+			.None => {
+				return .Err("socket is closed")
+			}
+		}
+		let flags: I32 = if BuildTarget.OS == .MacOS { 0x80000 } else { 0x4000 }
+		let again: I32 = if BuildTarget.OS == .MacOS { 35 } else { 11 }
+		for {
+			send_arm(pd, 1)
+			let n = fixed (data) { socket_send(fd as I32, data.AsPtr(), data.Len() as USize, flags) }
+			if n >= 0 { return .Ok(n as I64) }
+			let err = *send_errno()
+			if err == 4 { continue }
+			if err != again || send_wait(pd, 1, timeout) != 0 { break }
+		}
+	}
+	.Err("tcp send failed")
+}

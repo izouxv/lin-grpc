@@ -4,3 +4,4 @@ graphify-out/
 /src/testpb/
 __pycache__/
 /tests/interop/pb/
+/src/officialpb/

@@ -64,7 +64,43 @@ fun Collect(r: testpb.TransferCollectServer) -> grpc.Status {
 	grpc.OK()
 }
 
+// Send before the first request message. The final response must follow
+// client half-close, so a ping-pong implementation cannot pass this case.
+fun Push(r: testpb.TransferChatServer) -> Unit ! grpc.Status {
+	try r.Send(testpb.Chunk{ data: "ready" })
+	let sent = Channel[Bool].New(1)
+	_ = spawn {
+		var ok = true
+		for n in ["1", "2", "3"] {
+			if r.Send(testpb.Chunk{ data: "server" + n }).Ok() == .None {
+				ok = false
+				break
+			}
+		}
+		_ = sent <- ok
+	}
+	for n in ["1", "2", "3"] {
+		let got = try r.Recv()
+		if (got ?? testpb.Chunk{ data: "" }).data != "client" + n {
+			return .Err(grpc.Error(13, "bad client sequence"))
+		}
+	}
+	if try r.Recv() != .None {
+		return .Err(grpc.Error(13, "expected client half-close"))
+	}
+	if !(<-sent ?? false) { return .Err(grpc.Error(13, "server push failed")) }
+	r.Send(testpb.Chunk{ data: "done" })
+}
+
 fun Chat(r: testpb.TransferChatServer) -> grpc.Status {
+	for item in r.stream.context.metadata {
+		if item.0 == "push" && item.1 == "yes" {
+			if let .Err(e) = Push(r) {
+				return e
+			}
+			return grpc.OK()
+		}
+	}
 	for {
 		let msg = match r.Recv() {
 			.Ok(v) => v
@@ -81,6 +117,56 @@ fun Chat(r: testpb.TransferChatServer) -> grpc.Status {
 		}
 	}
 	grpc.OK()
+}
+
+fun Streams(c: testpb.TransferClient, x: testpb.Chunk) -> Unit ! grpc.Status {
+	let a = try c.Expand(Config(), x)
+	for i in [1, 2] {
+		let v = try a.Recv()
+		if (v ?? testpb.Chunk{ data: "" }).data != x.data {
+			return .Err(grpc.Error(13, "expand " + I64ToString(i)))
+		}
+	}
+	if try a.Recv() != .None { return .Err(grpc.Error(13, "missing EOF")) }
+	Println("PASS server streaming")
+	let b = try c.Collect(Config())
+	try b.Send(x)
+	try b.Send(x)
+	try b.CloseSend()
+	let merged = try b.Recv()
+	if merged.data != x.data + x.data {
+		return .Err(grpc.Error(13, "collect mismatch"))
+	}
+	Println("PASS client streaming")
+	let ctx = Config()
+	ctx.metadata.Push(.("push", "yes"))
+	let chat = try c.Chat(ctx)
+	let ready = try chat.Recv()
+	if (ready ?? testpb.Chunk{ data: "" }).data != "ready" {
+		return .Err(grpc.Error(13, "missing server push"))
+	}
+	let sent = Channel[Bool].New(1)
+	_ = spawn {
+		var ok = true
+		for n in ["1", "2", "3"] {
+			if chat.Send(testpb.Chunk{ data: "client" + n }).Ok() == .None {
+				ok = false
+				break
+			}
+		}
+		_ = sent <- ok && chat.CloseSend().Ok() != .None
+	}
+	for want in ["server1", "server2", "server3", "done"] {
+		let got = try chat.Recv()
+		if (got ?? testpb.Chunk{ data: "" }).data != want {
+			return .Err(grpc.Error(13, "expected " + want))
+		}
+	}
+	if try chat.Recv() != .None || !(<-sent ?? false) {
+		return .Err(grpc.Error(13, "duplex close failed"))
+	}
+	Println("PASS duplex server push, concurrent send/receive, half-close and EOF")
+	.Ok(.())
 }
 
 fun Client(port: I64) -> Unit ! grpc.Status {
@@ -100,26 +186,17 @@ fun Client(port: I64) -> Unit ! grpc.Status {
 	let ctx = Config()
 	ctx.metadata.Push(.("trace-bin", "你好"))
 	let y = try c.Echo(ctx, x)
-	if x.data != y.data || ctx.headers.Len() == 0 || ctx.headers[0].1 != "你好" || ctx.trailers.Len() == 0 || ctx.trailers[0].1 != "yes" {
+	var done = false
+	for item in ctx.trailers {
+		if item.0 == "done" && item.1 == "yes" {
+			done = true
+		}
+	}
+	if x.data != y.data || ctx.headers.Len() == 0 || ctx.headers[0].1 != "你好" || !done {
 		return .Err(grpc.Error(13, "metadata or echo mismatch"))
 	}
 	Println("PASS unary gzip and metadata")
-	let a = try c.Expand(Config(), x)
-	for i in [1, 2] {
-		let v = try a.Recv()
-		if (v ?? testpb.Chunk{ data: "" }).data != x.data {
-			return .Err(grpc.Error(13, "expand " + I64ToString(i)))
-		}
-	}
-	if try a.Recv() != .None { return .Err(grpc.Error(13, "missing EOF")) }
-	let b = try c.Collect(Config())
-	try b.Send(x)
-	try b.Send(x)
-	try b.CloseSend()
-	let merged = try b.Recv()
-	if merged.data != x.data + x.data {
-		return .Err(grpc.Error(13, "collect mismatch"))
-	}
+	try Streams(c, x)
 	let independent = try c.Chat(grpc.Context.New())
 	let sent = Channel[I64].New(1)
 	_ = spawn {
@@ -168,6 +245,11 @@ fun Client(port: I64) -> Unit ! grpc.Status {
 		return .Err(grpc.Error(13, "bad chat EOF"))
 	}
 	Println("PASS streaming, multiplex, status")
+	if os.Env("LIN_PEER") == "yes" {
+		let end = try c.Echo(Config(), testpb.Chunk{ data: "drain" })
+		if end.data != "drain" { return .Err(grpc.Error(13, "missing drain response")) }
+		return .Ok(.())
+	}
 	var small = Config()
 	small.limit = 2048
 	match c.Echo(small, testpb.Chunk{ data: "big" }) {
@@ -238,6 +320,24 @@ fun Client(port: I64) -> Unit ! grpc.Status {
 		}
 	}
 	Println("PASS bounded gzip, deadlines, retry, cancellation, interceptor and round_robin")
+	let old = try c.Chat(Config())
+	try old.Send(testpb.Chunk{ data: "rotate" })
+	let ready = try old.Recv()
+	if (ready ?? testpb.Chunk{ data: "" }).data != "rotate" {
+		return .Err(grpc.Error(13, "missing rotation"))
+	}
+	// Rebinding precedes grpc-go's asynchronous GOAWAY and PING exchange.
+	time.SleepMillis(400)
+	// Config leaves retries off. The new unary must use a fresh connection.
+	let next = try c.Echo(Config(), testpb.Chunk{ data: "generation" })
+	if next.data != "new" { return .Err(grpc.Error(13, "wrong generation")) }
+	try old.Send(testpb.Chunk{ data: "still active" })
+	try old.CloseSend()
+	let last = try old.Recv()
+	if (last ?? testpb.Chunk{ data: "" }).data != "still active" || try old.Recv() != .None {
+		return .Err(grpc.Error(13, "lost draining stream"))
+	}
+	Println("PASS GOAWAY preserves active stream and replaces session without RPC retry")
 	.Ok(.())
 }
 

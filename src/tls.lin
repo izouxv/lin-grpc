@@ -171,7 +171,7 @@ fun Flush(s: ^State) -> Unit ! String {
 		let data = unsafe ffi.StringFromBytes(buf.AsPtr(), n as I64)
 		var off = 0
 		for off < data.Len() {
-			let sent = try s.tcp.Send(data.Slice(off, data.Len()))
+			let sent = try SendTCP(s.tcp, data.Slice(off, data.Len()))
 			if sent <= 0 { return .Err("tls: short TCP write") }
 			off += sent
 		}

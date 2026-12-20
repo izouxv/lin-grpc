@@ -1,0 +1,11 @@
+syntax = "proto3";
+package xds.data.orca.v3;
+
+// Fields exercised by the grpc-go TestService. Its input message uses
+// different field numbers for both maps.
+message OrcaLoadReport {
+  double cpu_utilization = 1;
+  double mem_utilization = 2;
+  map<string, double> request_cost = 4;
+  map<string, double> utilization = 5;
+}

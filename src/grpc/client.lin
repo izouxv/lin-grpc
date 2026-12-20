@@ -4,6 +4,7 @@ import std.strings
 
 struct Pool {
 	links: Map[I64, http2.Session]
+	draining: List[http2.Session]
 	next: I64
 	closed: Bool
 }
@@ -75,7 +76,12 @@ def ClientConn {
 			ca: caFile
 			interceptors: []
 			gate: Channel[I64].New(1)
-			pool: box Pool{ links: [:]; next: 0; closed: false }
+			pool: box Pool{
+			links: [:]
+			draining: []
+			next: 0
+			closed: false
+		}
 		}
 	}
 
@@ -86,6 +92,9 @@ def ClientConn {
 		}
 		if self.pool.closed { return }
 		self.pool.closed = true
+		for link in self.pool.draining {
+			link.Stop()
+		}
 		for _, link in self.pool.links {
 			link.Stop()
 		}
@@ -115,11 +124,22 @@ def ClientConn {
 			let target = self.targets[index]
 			let addr = target.0 + ":" + I64ToString(target.1)
 			if let .Some(link) = p.links.Get(index) {
-				if !link.Closed() {
+				if !link.Closed() && !link.Draining() {
 					p.next = if self.policy == "round_robin" { index + 1 } else { index }
 					return .Ok(.(link, addr))
 				}
 				_ = p.links.Delete(index)
+				if !link.Closed() {
+					// Keep live streams reachable by Close while replacing the session.
+					let live: List[http2.Session] = []
+					for old in p.draining {
+						if !old.Closed() {
+							live.Push(old)
+						}
+					}
+					live.Push(link)
+					p.draining = live
+				}
 			}
 			match ConnectTo(ctx, target.0, target.1, self.ca, self.plain) {
 				.Ok(link) => {
@@ -154,23 +174,33 @@ def ClientConn {
 			}
 			i += 1
 		}
-		let pair = try self.Pick(ctx)
-		let scheme = if self.plain { "http" } else { "https" }
-		let fields: Metadata = [.(":method", "POST"), .(":scheme", scheme), .(":authority", pair.1), .(":path", path), .("te", "trailers"), .("content-type", "application/grpc"), .("grpc-accept-encoding", "gzip")]
-		if ctx.compress {
-			fields.Push(.("grpc-encoding", "gzip"))
+		// Only reselect on a pre-stream refusal. Never replay an opened RPC.
+		for _ in [0, 1] {
+			let pair = try self.Pick(ctx)
+			let scheme = if self.plain { "http" } else { "https" }
+			let fields: Metadata = [.(":method", "POST"), .(":scheme", scheme), .(":authority", pair.1), .(":path", path), .("te", "trailers"), .("content-type", "application/grpc"), .("grpc-accept-encoding", "gzip")]
+			if ctx.compress {
+				fields.Push(.("grpc-encoding", "gzip"))
+			}
+			if ctx.deadline != 0 {
+				let ns = ctx.deadline - time.NowNanos()
+				if ns <= 0 { return .Err(Error(4, "deadline exceeded")) }
+				fields.Push(.("grpc-timeout", TimeoutHeader(ns)))
+			}
+			try AddMetadata(fields, ctx.metadata)
+			let link = pair.0
+			match link.Open(fields) {
+				.Err(e) => {
+					return .Err(Error(14, e))
+				}
+				.Ok(wire) => {
+					if let .Some(w) = wire {
+						return .Ok(NewStream(w, ctx, path, false, "", false))
+					}
+				}
+			}
 		}
-		if ctx.deadline != 0 {
-			let ns = ctx.deadline - time.NowNanos()
-			if ns <= 0 { return .Err(Error(4, "deadline exceeded")) }
-			fields.Push(.("grpc-timeout", TimeoutHeader(ns)))
-		}
-		try AddMetadata(fields, ctx.metadata)
-		let link = pair.0
-		match link.Open(fields) {
-			.Err(e) => .Err(Error(14, e))
-			.Ok(w) => .Ok(NewStream(w, ctx, path, false, "", false))
-		}
+		.Err(Error(14, "http2: connection draining"))
 	}
 
 	fun Attempt(self, ctx: Context, path: String, data: String) -> String ! Status {

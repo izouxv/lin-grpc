@@ -1,0 +1,36 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.net
+import std.testing
+import std.time
+
+fun WriteAfterDisconnect() -> Unit ! String {
+	var listener = try net.TcpListener.Listen("127.0.0.1", 0)
+	defer {
+		listener.Close()
+	}
+	var client = try net.TcpStream.Connect("127.0.0.1", listener.Port())
+	defer {
+		client.Close()
+	}
+	var peer = try listener.Accept()
+	peer.Close()
+	client.SetReadTimeoutMs(1000)
+	if try client.Recv(1) != "" { return .Err("expected EOF") }
+	// The first send after FIN can succeed before the local stack sees RST.
+	// A further write must return an error without terminating the process.
+	for _ in [0, 1, 2, 3, 4] {
+		if SendTCP(client, "x").Ok() == .None {
+			if SendTCP(client, "y").Ok() == .None { return .Ok(.()) }
+		}
+		time.SleepMillis(10)
+	}
+	.Err("writes kept succeeding after disconnect")
+}
+
+@Test
+fun TestWriteAfterDisconnect(t: ^testing.Test) {
+	if let .Err(e) = WriteAfterDisconnect() {
+		t.Error(e)
+	}
+}

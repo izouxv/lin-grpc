@@ -12,6 +12,8 @@ A gRPC client and server over HTTP/2 for Lin 0.16.1. This repository includes th
 - **Routing and retries.** Configure targets before use. Only `pick_first` and `round_robin` are available. Retries are off by default and apply only to explicitly idempotent unary calls that return `UNAVAILABLE` before initial response headers. Streaming calls are never replayed. xDS and channelz are unsupported.
 - **Code generation.** [protoc-gen-lin](tools/protoc-gen-lin) accepts self-contained proto3 schemas. It rejects imports, explicit `oneof` groups and extensions. Maps become lists of entry messages and enums become `I32` values. Unknown fields are discarded on decode, so decoding and re-encoding can lose data from newer schemas.
 
+On macOS and Linux the transport sets `MSG_NOSIGNAL` per write. [The send helper](src/send.lin) uses Lin 0.16.1 TCP field offsets and netpoll functions. Recheck these when upgrading Lin. Windows uses the standard TCP sender.
+
 ### Verification and availability
 
 The [grpc-go interoperability suite](tests/interop/run.py) passed in both directions for all four RPC shapes over TLS and h2c on Apple Silicon macOS and Linux ARM64 and x86_64 containers. A separate macOS run required TLS 1.3 and verified ALPN `h2` in both directions. Windows x64 builds passed cross-compilation. Native Windows execution remains unverified.
@@ -82,14 +84,15 @@ pub fun Echo(conn: grpc.ClientConn, encoded: String) -> String ! grpc.Status {
 }
 ```
 
-- Create a shared `grpc.ClientConn.New(host, port, caFile)`, configure it before use and call `Close()` when finished. Append endpoints to `targets` and set `policy` to `pick_first` (default) or `round_robin`. One HTTP/2 session is reused per selected endpoint. Client interceptors run before opening each attempt.
+- Create a shared `grpc.ClientConn.New(host, port, caFile)`, configure it before use and call `Close()` when finished. Append endpoints to `targets` and set `policy` to `pick_first` (default) or `round_robin`. One HTTP/2 session is reused per selected endpoint. After GOAWAY, new calls use a replacement session while existing streams drain. Client interceptors run before opening each attempt.
 - Create a fresh `grpc.Context.New()` per call. `metadata`, `headers` and `trailers` are lists of key and value pairs. Use lowercase keys and raw bytes for `-bin` values. Read response metadata after receiving the response. Only unary `Invoke` retries, and only for UNAVAILABLE before initial headers when `idempotent = true` and `attempts > 1`. The same deadline applies to all attempts.
 - `Open(ctx, path)` returns a stream. Use `Send`, `CloseSend`, `Recv` and `Cancel`. One reader and one writer can operate concurrently. `Recv` returns `.Ok(.None)` for clean completion, distinct from an empty message. Drain the response or cancel. `One` requires exactly one message and a successful end.
 - Create `grpc.Server.New(certFile, keyFile)`, register methods and interceptors before calling `Serve(listener)`. Serve owns the TCP listener. A handler returns `grpc.OK()` or `grpc.Error(code, message)`. Set headers before the first send. Server interceptors receive the stream and next handler. Call `GracefulStop()` outside a handler to stop accepting and drain active streams.
 - Call `EnableHealth()` after registration to serve Check, List and Watch. `SetServing(name, bool)` updates a service. `EnableReflection()` enables v1 and v1alpha service listing and lookup by filename or generated symbol. File descriptors are supplied by generated registration functions.
 - Both peers accept gzip. Set `ctx.compress = true` to compress requests. The server uses gzip for replies when the client sends `grpc-encoding: gzip` and advertises gzip support. Each message has an independent compression history. The two codec files under `src/grpc/gzip` are identical to the original pure Lin package `lin-gzip` at commit `9f62a4b`. No zlib or Go runtime is needed.
+- For optional ORCA v3 server reporting, call `stream.SetORCAReport(bytes)` in a handler for a per-RPC trailer. Register `server.EnableORCA(() => current.Get())` before serving to publish out-of-band reports. Both take serialized `OrcaLoadReport` bytes. The provider must be concurrency-safe and return promptly. Subscribers receive a report immediately, then at their requested interval with a one-second minimum. Both features are opt-in and leave client balancing unchanged.
 
-See [the two-way example](tests/interop/peer.lin) for generated unary, client streaming, server streaming and bidirectional RPCs.
+See [the three-way example](tests/interop/peer.lin) for generated unary, client streaming, server streaming and bidirectional RPCs.
 
 ### protoc-gen-lin
 
@@ -131,6 +134,8 @@ CERT=/path/to/test-cert.pem KEY=/path/to/test-key.pem .lin/lin-echo
 
 ### grpc-go v1.86.0 interop
 
+The runner covers Lin to Go, Go to Lin and Lin to Lin under TLS and h2c. It checks client streaming, server streaming and bidirectional streaming, including server-first messages, concurrent reads and writes, half-close and EOF. The Lin to Go run also replaces the server during an active stream with RPC retries disabled.
+
 Use Go 1.26 or later, protoc, protoc-gen-go and protoc-gen-go-grpc for the test peer. Generate all the Lin test schemas in a single invocation in a fresh `src/testpb` directory. Set `CERT` and `KEY` to paths of a test certificate valid for 127.0.0.1 and its matching key.
 
 ```sh
@@ -142,4 +147,20 @@ python3 tests/interop/run.py .lin/rpcpeer .lin/gopeer "$CERT" "$KEY"
 python3 -m grpc_tools.protoc -Itests/interop --python_out=.lin/py fields.proto
 lin build tests/interop/fields.lin -o .lin/fields
 PYTHONPATH=.lin/py python3 tests/interop/fields.py .lin/fields
+```
+
+### Official Go client against Lin
+
+The [official test runner](tests/interop/official.py) runs the 18 cases in grpc-go v1.86.0's `interop_test.sh`, including both ORCA cases, against a single Lin TestService process per transport. It fails if the process exits during the run. The descriptor helper flattens the upstream TestService schemas for the Lin generator. The extra Go module dependencies stay in the build directory.
+
+```sh
+mkdir -p .lin src/officialpb
+(cd tests/interop && go run ./descriptor) > .lin/interop.desc
+protoc -Itests/interop --descriptor_set_in=.lin/interop.desc --plugin=protoc-gen-lin=tools/protoc-gen-lin --lin_out=src/officialpb interop.proto orca.proto
+lin build tests/interop/official.lin -o .lin/official
+cp tests/interop/go.mod .lin/official.mod
+cp tests/interop/go.sum .lin/official.sum
+(cd tests/interop && go build -mod=mod -modfile=../../.lin/official.mod -o ../../.lin/go-client google.golang.org/grpc/interop/client)
+grpc_dir=$(cd tests/interop && go list -m -f '{{.Dir}}' google.golang.org/grpc)
+python3 tests/interop/official.py .lin/official .lin/go-client "$grpc_dir" "$CERT" "$KEY"
 ```

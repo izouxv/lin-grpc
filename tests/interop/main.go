@@ -26,10 +26,18 @@ import (
 var identity string
 var attempts atomic.Int64
 
-type transfer struct{ pb.UnimplementedTransferServer }
+type transfer struct {
+	pb.UnimplementedTransferServer
+	rotate func() error
+}
 
-func (transfer) Echo(ctx context.Context, x *pb.Chunk) (*pb.Chunk, error) {
+func (srv transfer) Echo(ctx context.Context, x *pb.Chunk) (*pb.Chunk, error) {
 	switch string(x.Data) {
+	case "generation":
+		if srv.rotate != nil {
+			return nil, status.Error(codes.Internal, "picked draining server")
+		}
+		return &pb.Chunk{Data: []byte("new")}, nil
 	case "id":
 		return &pb.Chunk{Data: []byte(identity)}, nil
 	case "retry":
@@ -70,7 +78,38 @@ func (transfer) Collect(s grpc.ClientStreamingServer[pb.Chunk, pb.Chunk]) error 
 		out.Data = append(out.Data, x.Data...)
 	}
 }
-func (transfer) Chat(s grpc.BidiStreamingServer[pb.Chunk, pb.Chunk]) error {
+func (srv transfer) Chat(s grpc.BidiStreamingServer[pb.Chunk, pb.Chunk]) error {
+	if push := metadata.ValueFromIncomingContext(s.Context(), "push"); len(push) > 0 && push[0] == "yes" {
+		if err := s.Send(&pb.Chunk{Data: []byte("ready")}); err != nil {
+			return err
+		}
+		sent := make(chan error, 1)
+		go func() {
+			for _, n := range []string{"1", "2", "3"} {
+				if err := s.Send(&pb.Chunk{Data: []byte("server" + n)}); err != nil {
+					sent <- err
+					return
+				}
+			}
+			sent <- nil
+		}()
+		for _, n := range []string{"1", "2", "3"} {
+			x, err := s.Recv()
+			if err != nil {
+				return err
+			}
+			if string(x.Data) != "client"+n {
+				return status.Error(codes.Internal, "bad client sequence")
+			}
+		}
+		if _, err := s.Recv(); err != io.EOF {
+			return status.Error(codes.Internal, "expected client half-close")
+		}
+		if err := <-sent; err != nil {
+			return err
+		}
+		return s.Send(&pb.Chunk{Data: []byte("done")})
+	}
 	for {
 		x, err := s.Recv()
 		if err == io.EOF {
@@ -78,6 +117,11 @@ func (transfer) Chat(s grpc.BidiStreamingServer[pb.Chunk, pb.Chunk]) error {
 		}
 		if err != nil {
 			return err
+		}
+		if string(x.Data) == "rotate" && srv.rotate != nil {
+			if err := srv.rotate(); err != nil {
+				return err
+			}
 		}
 		if err = s.Send(x); err != nil {
 			return err
@@ -106,7 +150,23 @@ func main() {
 		l, err := net.Listen("tcp4", "127.0.0.1:0")
 		check(err)
 		s := grpc.NewServer(grpc.Creds(creds))
-		pb.RegisterTransferServer(s, transfer{})
+		// Keep the current Chat RPC alive while a replacement takes new calls.
+		addr := l.Addr().String()
+		pb.RegisterTransferServer(s, transfer{rotate: func() error {
+			go s.GracefulStop()
+			for range 100 {
+				next, err := net.Listen("tcp4", addr)
+				if err != nil {
+					time.Sleep(10 * time.Millisecond)
+					continue
+				}
+				replacement := grpc.NewServer(grpc.Creds(creds))
+				pb.RegisterTransferServer(replacement, transfer{})
+				go replacement.Serve(next)
+				return nil
+			}
+			return status.Error(codes.Unavailable, "replacement did not bind")
+		}})
 		identity = fmt.Sprint(l.Addr().(*net.TCPAddr).Port)
 		fmt.Println(identity)
 		check(s.Serve(l))
@@ -138,6 +198,7 @@ func main() {
 	}
 	_, err = a.Recv()
 	assert(err == io.EOF)
+	fmt.Println("PASS server streaming")
 	b, err := c.Collect(ctx)
 	check(err)
 	check(b.Send(x))
@@ -145,6 +206,31 @@ func main() {
 	y, err = b.CloseAndRecv()
 	check(err)
 	assert(bytes.Equal(y.Data, bytes.Repeat(x.Data, 2)))
+	fmt.Println("PASS client streaming")
+	push, err := c.Chat(metadata.AppendToOutgoingContext(ctx, "push", "yes"))
+	check(err)
+	ready, err := push.Recv()
+	check(err)
+	assert(string(ready.Data) == "ready")
+	sent := make(chan error, 1)
+	go func() {
+		for _, n := range []string{"1", "2", "3"} {
+			if err := push.Send(&pb.Chunk{Data: []byte("client" + n)}); err != nil {
+				sent <- err
+				return
+			}
+		}
+		sent <- push.CloseSend()
+	}()
+	for _, want := range []string{"server1", "server2", "server3", "done"} {
+		msg, err := push.Recv()
+		check(err)
+		assert(string(msg.Data) == want)
+	}
+	check(<-sent)
+	_, err = push.Recv()
+	assert(err == io.EOF)
+	fmt.Println("PASS duplex server push, concurrent send/receive, half-close and EOF")
 	d, err := c.Chat(ctx)
 	check(err)
 	check(d.Send(x))

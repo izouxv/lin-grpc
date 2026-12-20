@@ -31,6 +31,7 @@ enum Op {
 }
 
 internal struct Session {
+	draining: Mutex[Bool]
 	ops: Channel[Op]
 	done: Channel[I64]
 }
@@ -58,7 +59,6 @@ struct Owner {
 	link: Session
 	flows: Map[I32, ^Flow]
 	last: I32
-	draining: Bool
 }
 
 fun NewPipe() -> ^Pipe {
@@ -104,6 +104,10 @@ fun Wake(link: Session, op: Op) -> Bool {
 }
 
 def Session {
+	internal fun Draining(self) -> Bool {
+		self.draining.Get()
+	}
+
 	internal fun Closed(self) -> Bool {
 		self.done.IsClosed()
 	}
@@ -120,9 +124,15 @@ def Session {
 		_ = <-self.done
 	}
 
-	internal fun Open(self, fields: Fields) -> Wire ! String {
+	// None means GOAWAY won the race with pool selection. No RPC data
+	// has been sent, so another connection can be selected safely.
+
+	internal fun Open(self, fields: Fields) -> ?Wire ! String {
 		let p = NewPipe()
-		if !Wake(self, .Start(p, fields)) { return .Err("http2: connection closed") }
+		if !Wake(self, .Start(p, fields)) {
+			if self.Draining() { return .Ok(.None) }
+			return .Err("http2: connection closed")
+		}
 		let id = select {
 			let value = <-p.ack {
 				value ?? 0
@@ -131,8 +141,11 @@ def Session {
 				0
 			}
 		}
-		if id <= 0 { return .Err("http2: cannot open stream") }
-		.Ok(Wire{ id: id as I32; pipe: p; session: self })
+		if id <= 0 {
+			if self.Draining() { return .Ok(.None) }
+			return .Err("http2: cannot open stream")
+		}
+		.Ok(.Some(Wire{ id: id as I32; pipe: p; session: self }))
 	}
 }
 
@@ -193,7 +206,7 @@ fun MuxField(h: USize, frame: *FrameHeader, key: *U8, n: USize, val: *U8, m: USi
 	}
 	let id = unsafe frame[0].streamId
 	if !x.flows.Has(id) {
-		if !x.server || x.draining || id <= x.last { return -521 }
+		if !x.server || x.link.Draining() || id <= x.last { return -521 }
 		x.last = id
 		x.flows.Set(id, NewFlow(NewPipe()))
 	}
@@ -221,7 +234,7 @@ fun MuxFrame(h: USize, frame: *FrameHeader, user: U64) -> I32 {
 	}
 	let hd = unsafe frame[0]
 	if hd.kind == 7 {
-		x.draining = true
+		x.link.draining.Set(true)
 		return 0
 	}
 	if hd.kind != 1 && hd.kind != 0 { return 0 }
@@ -369,7 +382,7 @@ fun Process(x: ^Owner, h: USize, op: Op, secure: ?tls.Stream) -> Bool {
 			return false
 		}
 		.Drain => {
-			x.draining = true
+			x.link.draining.Set(true)
 			unsafe {
 				_ = nghttp2_submit_goaway(h, 0, x.last, 0, 0, 0)
 			}
@@ -390,7 +403,7 @@ fun Process(x: ^Owner, h: USize, op: Op, secure: ?tls.Stream) -> Bool {
 			}
 		}
 		.Start(p, fields) => {
-			if x.draining {
+			if x.link.Draining() {
 				FinishPipe(p, "http2: draining")
 			} else {
 				let id = SubmitFields(h, 0, fields, false)
@@ -453,7 +466,7 @@ fun DrainOutput(h: USize, tcp: net.TcpStream, secure: ?tls.Stream) -> Bool {
 			.None => {
 				var offset = 0
 				for offset < raw.Len() {
-					let sent = tcp.Send(raw.Slice(offset, raw.Len())).Ok() ?? 0
+					let sent = tls.SendTCP(tcp, raw.Slice(offset, raw.Len())).Ok() ?? 0
 					if sent <= 0 { return false }
 					offset += sent
 				}
@@ -511,7 +524,7 @@ fun RunSession(x: ^Owner, tcp: net.TcpStream, secure: ?tls.Stream) {
 		}
 	}
 	for DrainOutput(h, tcp, secure) {
-		if x.draining && x.flows.Len() == 0 { break }
+		if x.link.Draining() && x.flows.Len() == 0 { break }
 		if let .Some(conn) = secure {
 			if conn.ReceivedClose() { break }
 		}
@@ -522,14 +535,17 @@ fun RunSession(x: ^Owner, tcp: net.TcpStream, secure: ?tls.Stream) {
 }
 
 fun Launch(server: Bool, tcp: net.TcpStream, secure: ?tls.Stream, dispatch: (Wire) -> Unit) -> Session {
-	let link = Session{ ops: Channel[Op].New(32); done: Channel[I64].New(1) }
+	let link = Session{
+		draining: Mutex[Bool].New(false)
+		ops: Channel[Op].New(32)
+		done: Channel[I64].New(1)
+	}
 	let owner = box Owner{
 		server: server
 		dispatch: dispatch
 		link: link
 		flows: [:]
 		last: 0
-		draining: false
 	}
 	_ = spawn { RunSession(owner, tcp, secure) }
 	link

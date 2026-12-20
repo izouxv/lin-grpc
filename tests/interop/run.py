@@ -1,4 +1,4 @@
-"""Run both roles over TLS and explicit h2c with independently bound Go servers."""
+"""Run Lin to Go, Go to Lin, and Lin to Lin over TLS and explicit h2c."""
 
 from contextlib import contextmanager
 import os
@@ -32,7 +32,8 @@ def start(binary, env):
 
 for secure in [True, False]:
     env = dict(
-        os.environ, PORT="", CERT=cert if secure else "", KEY=key if secure else ""
+        os.environ, PORT="", LIN_PEER="",
+        CERT=cert if secure else "", KEY=key if secure else "",
     )
     print("Testing Lin to Go", "TLS" if secure else "h2c", flush=True)
     with start(go, env) as port, start(go, env) as other, socket.socket() as silent:
@@ -45,4 +46,11 @@ for secure in [True, False]:
     print("Testing Go to Lin", "TLS" if secure else "h2c", flush=True)
     with start(lin, env) as port:
         subprocess.run([go], env=dict(env, PORT=port), timeout=25, check=True)
+    print("PASS graceful stop", flush=True)
+
+    print("Testing Lin to Lin", "TLS" if secure else "h2c", flush=True)
+    with start(lin, env) as port:
+        subprocess.run(
+            [lin], env=dict(env, PORT=port, LIN_PEER="yes"), timeout=25, check=True
+        )
     print("PASS graceful stop", flush=True)
