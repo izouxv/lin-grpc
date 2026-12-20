@@ -6,11 +6,11 @@ Use `import grpc` for clients and servers. The package depends on [lin-tls](http
 
 ## Installation
 
-**While 0.1.2 is in development**, the Git examples below use the existing main branch and TLS 0.1.1. To try that version, use the [copy-and-run Echo demo](#echo-server-and-client) or add both lines below under `[dependencies]` in your project's `lin.toml`. Lin 0.16.1 does not resolve transitive dependencies from Git checkouts. Run `lin fetch` and keep `lin.lock` to pin the resolved commits.
+For **0.1.2 via Git**, use the [copy-and-run Echo demo](#echo-server-and-client) or add both lines below under `[dependencies]` in your project's `lin.toml`. Lin 0.16.1 does not resolve transitive dependencies from Git checkouts. Run `lin fetch` and keep `lin.lock` to pin the resolved commits.
 
 ```toml
-grpc = { git = "https://github.com/izouxv/lin-grpc.git", branch = "main" }
-tls = { git = "https://github.com/izouxv/lin-tls.git", tag = "0.1.1" }
+grpc = { git = "https://github.com/izouxv/lin-grpc.git", tag = "0.1.2" }
+tls = { git = "https://github.com/izouxv/lin-tls.git", tag = "0.1.2" }
 ```
 
 **After [Lin Packages](https://github.com/linlang-dev/packages) lists both 0.1.2 releases**, use this single command in a fresh project instead. The registry resolves TLS automatically.
@@ -53,8 +53,8 @@ version = "0.1.0"
 entry = "client.lin"
 
 [dependencies]
-grpc = { git = "https://github.com/izouxv/lin-grpc.git", branch = "main" }
-tls = { git = "https://github.com/izouxv/lin-tls.git", tag = "0.1.1" }
+grpc = { git = "https://github.com/izouxv/lin-grpc.git", tag = "0.1.2" }
+tls = { git = "https://github.com/izouxv/lin-tls.git", tag = "0.1.2" }
 TOML
 lin fetch
 cat > echo.proto <<'PROTO'
@@ -136,7 +136,7 @@ To run the two programs separately, run `cd lin-grpc-demo && ./server` in one te
 - **Keepalive.** Each peer enables PING independently. Keepalive is off by default. The client does not increase the PING interval after a `too_many_pings` GOAWAY. Server connection age has no random jitter. See [timer settings](#connection-state-and-keepalive) before enabling idle PINGs.
 - **Code generation.** [protoc-gen-lin](tools/protoc-gen-lin) accepts self-contained proto3 schemas. It rejects imports, explicit `oneof` groups and extensions. Maps become lists of entry messages and enums become `I32` values. Unknown fields are discarded on decode, so decoding and re-encoding can lose data from newer schemas.
 
-On macOS and Linux the transport sets `MSG_NOSIGNAL` per write. [The send helper](https://github.com/izouxv/lin-tls/blob/0.1.1/tls/send.lin) uses Lin 0.16.1 TCP field offsets and netpoll functions. Recheck these when upgrading Lin. Windows uses the standard TCP sender.
+On macOS and Linux the transport sets `MSG_NOSIGNAL` per write. [The send helper](https://github.com/izouxv/lin-tls/blob/0.1.2/tls/send.lin) uses Lin 0.16.1 TCP field offsets and netpoll functions. Recheck these when upgrading Lin. Windows uses the standard TCP sender.
 
 ### Verification and availability
 
@@ -192,7 +192,7 @@ Remove `--check` to regenerate the macOS, Linux and Windows bindings together. R
 | Linux x86_64 or ARM64 (glibc) | `libssl.so.3` and `libcrypto.so.3` |
 | Windows x64 | `libssl-3-x64.dll` and `libcrypto-3-x64.dll` from the same distribution beside the executable |
 
-For low-level TLS streams and verification examples, see [lin-tls](https://github.com/izouxv/lin-tls/tree/0.1.1).
+For low-level TLS streams and verification examples, see [lin-tls](https://github.com/izouxv/lin-tls/tree/0.1.2).
 
 ## HTTP/2 and gRPC
 
