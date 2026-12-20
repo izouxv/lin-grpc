@@ -1,4 +1,4 @@
 [package]
-name = "tls"
+name = "lin-grpc"
 version = "0.1.0"
-entry = "src"
+entry = "tls"

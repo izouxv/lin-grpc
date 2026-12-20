@@ -692,9 +692,9 @@ internal/grpctest/tlogger_test.go	59	TestWarningf	excluded	-	-	Go runtime or pri
 internal/grpctest/tlogger_test.go	63	TestWarningDepth	excluded	-	-	Go runtime or private Go test infrastructure
 internal/grpctest/tlogger_test.go	67	TestError	excluded	-	-	Go runtime or private Go test infrastructure
 internal/grpcutil/compressor_test.go	25	TestRegisteredCompressors	pending	-	-	-
-internal/grpcutil/encode_duration_test.go	26	TestEncodeDuration	ported	src/grpc/upstream_test.lin	TestEncodeDuration	-
+internal/grpcutil/encode_duration_test.go	26	TestEncodeDuration	ported	tls/grpc/upstream_test.lin	TestEncodeDuration	-
 internal/grpcutil/method_test.go	25	TestParseMethod	pending	-	-	-
-internal/grpcutil/method_test.go	48	TestContentSubtype	partial	src/grpc/upstream_test.lin	TestContentSubtype	validation only, no codec registry
+internal/grpcutil/method_test.go	48	TestContentSubtype	partial	tls/grpc/upstream_test.lin	TestContentSubtype	validation only, no codec registry
 internal/hierarchy/hierarchy_ext_test.go	30	TestFromEndpoint	pending	-	-	-
 internal/hierarchy/hierarchy_ext_test.go	56	TestSetInEndpoint	pending	-	-	-
 internal/hierarchy/hierarchy_ext_test.go	84	TestGroup	pending	-	-	-
@@ -801,12 +801,12 @@ internal/transport/handler_server_test.go	589	TestHandlerTransport_HandleStreams
 internal/transport/handler_server_test.go	610	TestHandlerTransport_HandleStreams_WriteStatusWrite	pending	-	-	-
 internal/transport/handler_server_test.go	631	TestHandlerTransport_HandleStreams_ErrDetails	pending	-	-	-
 internal/transport/handler_server_test.go	680	TestHandlerTransport_HandleStreams_StatsHandlers	pending	-	-	-
-internal/transport/http_util_test.go	40	TestDecodeTimeout	ported	src/grpc/upstream_test.lin	TestDecodeTimeout	-
-internal/transport/http_util_test.go	80	TestEncodeGrpcMessage	ported	src/grpc/upstream_test.lin	TestEncodeGrpcMessage	-
-internal/transport/http_util_test.go	116	TestDecodeGrpcMessage	ported	src/grpc/upstream_test.lin	TestDecodeGrpcMessage	-
-internal/transport/http_util_test.go	154	TestDecodeEncodeGrpcMessage	ported	src/grpc/upstream_test.lin	TestDecodeEncodeGrpcMessage	-
-internal/transport/http_util_test.go	179	TestEncodeMetadataHeader	partial	src/grpc/upstream_test.lin	TestEncodeMetadataHeader	lowercase headers only
-internal/transport/http_util_test.go	199	TestDecodeMetadataHeader	ported	src/grpc/upstream_test.lin	TestDecodeMetadataHeader	-
+internal/transport/http_util_test.go	40	TestDecodeTimeout	ported	tls/grpc/upstream_test.lin	TestDecodeTimeout	-
+internal/transport/http_util_test.go	80	TestEncodeGrpcMessage	ported	tls/grpc/upstream_test.lin	TestEncodeGrpcMessage	-
+internal/transport/http_util_test.go	116	TestDecodeGrpcMessage	ported	tls/grpc/upstream_test.lin	TestDecodeGrpcMessage	-
+internal/transport/http_util_test.go	154	TestDecodeEncodeGrpcMessage	ported	tls/grpc/upstream_test.lin	TestDecodeEncodeGrpcMessage	-
+internal/transport/http_util_test.go	179	TestEncodeMetadataHeader	partial	tls/grpc/upstream_test.lin	TestEncodeMetadataHeader	lowercase headers only
+internal/transport/http_util_test.go	199	TestDecodeMetadataHeader	ported	tls/grpc/upstream_test.lin	TestDecodeMetadataHeader	-
 internal/transport/http_util_test.go	221	TestParseDialTarget	pending	-	-	-
 internal/transport/http_util_test.go	260	TestWriteBadConnection	pending	-	-	-
 internal/transport/http_util_test.go	286	TestBufWriterSharedFlushAllocations	pending	-	-	-
@@ -872,8 +872,8 @@ internal/transport/transport_test.go	1686	TestEncodingRequiredStatus	pending	-	-
 internal/transport/transport_test.go	1716	TestInvalidContentType	pending	-	-	-
 internal/transport/transport_test.go	1738	TestNonGRPCDataCollectionAcrossMultipleFrames	pending	-	-	-
 internal/transport/transport_test.go	1783	TestHeaderChanClosedAfterReceivingAnInvalidHeader	pending	-	-	-
-internal/transport/transport_test.go	1803	TestIsReservedHeader	ported	src/grpc/upstream_test.lin	TestIsReservedHeader	-
-internal/transport/transport_test.go	1828	TestContextErr	partial	src/grpc/upstream_test.lin	TestContextErr	Lin cancellation message and deadline
+internal/transport/transport_test.go	1803	TestIsReservedHeader	ported	tls/grpc/upstream_test.lin	TestIsReservedHeader	-
+internal/transport/transport_test.go	1828	TestContextErr	partial	tls/grpc/upstream_test.lin	TestContextErr	Lin cancellation message and deadline
 internal/transport/transport_test.go	1852	TestAccountCheckWindowSizeWithLargeWindow	pending	-	-	-
 internal/transport/transport_test.go	1865	TestAccountCheckWindowSizeWithSmallWindow	pending	-	-	-
 internal/transport/transport_test.go	1877	TestAccountCheckDynamicWindowSmallMessage	pending	-	-	-
@@ -1597,12 +1597,12 @@ mem/buffers_test.go	389	TestBuffer_SliceSubslice	excluded	-	-	Go runtime or priv
 mem/buffers_test.go	402	TestBuffer_SliceEmpty	excluded	-	-	Go runtime or private Go test infrastructure
 mem/buffers_test.go	415	TestBuffer_SliceBoundsCheck	excluded	-	-	Go runtime or private Go test infrastructure
 metadata/metadata_test.go	43	TestPairsMD	pending	-	-	-
-metadata/metadata_test.go	60	TestCopy	ported	src/grpc/upstream_test.lin	TestCopy	-
-metadata/metadata_test.go	73	TestJoin	ported	src/grpc/upstream_test.lin	TestJoin	-
-metadata/metadata_test.go	90	TestGet	ported	src/grpc/upstream_test.lin	TestGet	-
-metadata/metadata_test.go	107	TestSet	ported	src/grpc/upstream_test.lin	TestSet	-
-metadata/metadata_test.go	140	TestAppend	ported	src/grpc/upstream_test.lin	TestAppend	-
-metadata/metadata_test.go	174	TestDelete	ported	src/grpc/upstream_test.lin	TestDelete	-
+metadata/metadata_test.go	60	TestCopy	ported	tls/grpc/upstream_test.lin	TestCopy	-
+metadata/metadata_test.go	73	TestJoin	ported	tls/grpc/upstream_test.lin	TestJoin	-
+metadata/metadata_test.go	90	TestGet	ported	tls/grpc/upstream_test.lin	TestGet	-
+metadata/metadata_test.go	107	TestSet	ported	tls/grpc/upstream_test.lin	TestSet	-
+metadata/metadata_test.go	140	TestAppend	ported	tls/grpc/upstream_test.lin	TestAppend	-
+metadata/metadata_test.go	174	TestDelete	ported	tls/grpc/upstream_test.lin	TestDelete	-
 metadata/metadata_test.go	203	TestFromIncomingContext	pending	-	-	-
 metadata/metadata_test.go	238	TestValueFromIncomingContext	pending	-	-	-
 metadata/metadata_test.go	283	TestAppendToOutgoingContext	pending	-	-	-
@@ -1660,10 +1660,10 @@ resolver_test.go	150	TestResolverAddressesToEndpointsUsingNewAddresses	pending	-
 rpc_util_test.go	75	TestNewAcceptedCompressionConfig	pending	-	-	-
 rpc_util_test.go	201	TestSimpleParsing	ported	tests/grpc-go/framing.lin	eof,empty,one,truncated,short,large	-
 rpc_util_test.go	228	TestMultipleParsing	ported	tests/grpc-go/framing.lin	multiple	-
-rpc_util_test.go	257	TestEncode	ported	src/grpc/upstream_test.lin	TestEncode	-
+rpc_util_test.go	257	TestEncode	ported	tls/grpc/upstream_test.lin	TestEncode	-
 rpc_util_test.go	279	TestCompress	pending	-	-	-
 rpc_util_test.go	326	TestToRPCErr	pending	-	-	-
-rpc_util_test.go	464	TestDecompress	partial	src/grpc/upstream_test.lin	TestDecompress	gzip, no deprecated Go decompressor
+rpc_util_test.go	464	TestDecompress	partial	tls/grpc/upstream_test.lin	TestDecompress	gzip, no deprecated Go decompressor
 rpc_util_test.go	581	TestDecompress_NoReadAfterEOF	pending	-	-	-
 rpc_util_test.go	636	TestDecompress_ClosesReader	pending	-	-	-
 server_ext_test.go	42	TestServer_MaxHandlers	pending	-	-	-
@@ -1768,8 +1768,8 @@ status/status_test.go	272	TestCodeWrapped	pending	-	-	-
 status/status_test.go	280	TestCodeImplementsInterfaceWrapped	pending	-	-	-
 status/status_test.go	288	TestConvertKnownError	pending	-	-	-
 status/status_test.go	297	TestConvertUnknownError	pending	-	-	-
-status/status_test.go	306	TestStatus_ErrorDetails	partial	src/grpc/upstream_test.lin	TestStatus_ErrorDetails	raw Any bytes, no type registry
-status/status_test.go	368	TestStatus_WithDetails_Fail	partial	src/grpc/upstream_test.lin	TestStatus_WithDetails_Fail	OK rejection, no Go nil status
+status/status_test.go	306	TestStatus_ErrorDetails	partial	tls/grpc/upstream_test.lin	TestStatus_ErrorDetails	raw Any bytes, no type registry
+status/status_test.go	368	TestStatus_WithDetails_Fail	partial	tls/grpc/upstream_test.lin	TestStatus_WithDetails_Fail	OK rejection, no Go nil status
 status/status_test.go	381	TestStatus_ErrorDetails_Fail	pending	-	-	-
 status/status_test.go	464	TestFromContextError	pending	-	-	-
 stream_test.go	48	TestStream_Header_TrailersOnly	pending	-	-	-
@@ -2061,10 +2061,10 @@ test/healthcheck_test.go	1106	TestHealthWatchOverallServerHealthChange	ported	te
 test/healthcheck_test.go	1128	TestUnknownHandler	pending	-	-	-
 test/healthcheck_test.go	1154	TestHealthCheckServingStatus	ported	tests/grpc-go/core.lin	TestHealthCheckServingStatus	-
 test/healthcheck_test.go	1177	TestHealthCheckUnregisterHealthListener	pending	-	-	-
-test/http_header_end2end_test.go	35	TestHTTPHeaderFrameErrorHandlingHTTPMode	partial	src/grpc/upstream_test.lin	TestHTTPHeaderFrameErrorHandlingHTTPMode	decoded headers, no raw transport fixture
-test/http_header_end2end_test.go	99	TestHTTPHeaderFrameErrorHandlingInitialHeader	partial	src/grpc/upstream_test.lin	TestHTTPHeaderFrameErrorHandlingInitialHeader	decoded headers, no raw transport fixture
-test/http_header_end2end_test.go	155	TestHTTPHeaderFrameErrorHandlingNormalTrailer	partial	src/grpc/upstream_test.lin	TestHTTPHeaderFrameErrorHandlingNormalTrailer	decoded headers, no raw transport fixture
-test/http_header_end2end_test.go	215	TestHTTPHeaderFrameErrorHandlingMoreThanTwoHeaders	partial	src/grpc/upstream_test.lin	TestHTTPHeaderFrameErrorHandlingMoreThanTwoHeaders	decoded headers, no raw transport fixture
+test/http_header_end2end_test.go	35	TestHTTPHeaderFrameErrorHandlingHTTPMode	partial	tls/grpc/upstream_test.lin	TestHTTPHeaderFrameErrorHandlingHTTPMode	decoded headers, no raw transport fixture
+test/http_header_end2end_test.go	99	TestHTTPHeaderFrameErrorHandlingInitialHeader	partial	tls/grpc/upstream_test.lin	TestHTTPHeaderFrameErrorHandlingInitialHeader	decoded headers, no raw transport fixture
+test/http_header_end2end_test.go	155	TestHTTPHeaderFrameErrorHandlingNormalTrailer	partial	tls/grpc/upstream_test.lin	TestHTTPHeaderFrameErrorHandlingNormalTrailer	decoded headers, no raw transport fixture
+test/http_header_end2end_test.go	215	TestHTTPHeaderFrameErrorHandlingMoreThanTwoHeaders	partial	tls/grpc/upstream_test.lin	TestHTTPHeaderFrameErrorHandlingMoreThanTwoHeaders	decoded headers, no raw transport fixture
 test/insecure_creds_test.go	63	TestInsecureCreds	pending	-	-	-
 test/insecure_creds_test.go	139	TestInsecureCreds_WithPerRPCCredentials_AsCallOption	pending	-	-	-
 test/insecure_creds_test.go	174	TestInsecureCreds_WithPerRPCCredentials_AsDialOption	pending	-	-	-

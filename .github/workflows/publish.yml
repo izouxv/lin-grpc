@@ -1,0 +1,29 @@
+name: Publish Lin package
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install Lin 0.16.1
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o lin.tar.gz https://github.com/linlang-dev/lin/releases/download/0.16.1/lin-0.16.1-linux-x86_64.tar.gz
+          echo '6ad27cbea3155066cbffb3822a8109644ec6d472ed4182e851819171bec2f478  lin.tar.gz' | sha256sum -c -
+          tar -xzf lin.tar.gz
+          echo "LIN_HOME=$PWD/lin-0.16.1-linux-x86_64" >> "$GITHUB_ENV"
+          echo "$PWD/lin-0.16.1-linux-x86_64/bin" >> "$GITHUB_PATH"
+      - name: Verify and publish
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          lin test tls/grpc --no-cache
+          lin publish

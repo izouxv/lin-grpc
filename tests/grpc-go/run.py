@@ -10,7 +10,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 SUITE = Path("tests/grpc-go")
-UNIT = "src/grpc/upstream_test.lin"
+UNIT = "tls/grpc/upstream_test.lin"
 PROGRAMS = ("core", "framing", "transport")
 COVERAGE = ("ported", "partial", "difference", "excluded", "pending")
 
@@ -58,7 +58,7 @@ def main():
         if not Path(os.environ.get(name, "")).is_file():
             sys.exit(f"Set {name} to an existing loopback test fixture")
     Path(".lin").mkdir(exist_ok=True)
-    unit = run(["lin", "test", "src/grpc", "-v", "--no-cache"])
+    unit = run(["lin", "test", "tls/grpc", "-v", "--no-cache"])
     results = {UNIT: {"unit": set(re.findall(r"PASS\s+\[.*?\]\s+(Test\w+)", unit))}}
     for program in PROGRAMS:
         file = (SUITE / f"{program}.lin").as_posix()
