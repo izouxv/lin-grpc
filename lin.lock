@@ -4,8 +4,8 @@ version = 1
 [[package]]
 name = "tls"
 git = "https://github.com/izouxv/lin-tls.git"
-requested = "version:0.1.1"
-rev = "389f562e2200a261cce9d65b39b134679d1558c4"
+requested = "version:0.1.2"
+rev = "428a96bde3b9413219812d6fb3d14b9154301d3c"
 pkg = "izouxv/lin-tls"
-version = "0.1.1"
+version = "0.1.2"
 registry = "https://linlang-dev.github.io/packages"
